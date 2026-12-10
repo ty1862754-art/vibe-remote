@@ -17,23 +17,53 @@ import qrcode
 import qrcode.image.svg
 import uvicorn
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__
 from .asr_engine import SenseVoiceAsrEngine
 from .config import AppConfig, get_lan_ip, load_config
 from .overlay import StatusOverlay
 from .state_hub import ServerStateHub
+from .tls_certs import TlsBundle, ensure_tls_bundle
 from .tray import SystemTrayController, set_console_visible
 from .udp_server import start_udp_server
 from .updater import check_latest_release, download_windows_update
 from .win_input import WindowsInputController, is_admin
 
 logger = logging.getLogger(__name__)
-if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-    WEB_DEBUG_PATH = Path(sys._MEIPASS) / "vibe_server" / "web_debug.html"
-else:
-    WEB_DEBUG_PATH = Path(__file__).resolve().parent / "web_debug.html"
+
+
+def _asset_path(filename: str) -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "vibe_server" / filename
+    return Path(__file__).resolve().parent / filename
+
+
+WEB_DEBUG_PATH = _asset_path("web_debug.html")
+IOS_APP_PATH = _asset_path("ios_app.html")
+IOS_SETUP_PATH = _asset_path("ios_setup.html")
+
+_CACHED_IOS_ICON_PNG: bytes | None = None
+
+
+def _render_ios_icon_png() -> bytes:
+    global _CACHED_IOS_ICON_PNG
+    if _CACHED_IOS_ICON_PNG is not None:
+        return _CACHED_IOS_ICON_PNG
+    from PIL import Image, ImageDraw
+
+    size = 180
+    img = Image.new("RGBA", (size, size), (11, 15, 23, 255))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((8, 8, size - 9, size - 9), radius=38, fill=(15, 23, 42, 255), outline=(59, 130, 246, 255), width=8)
+    d.rounded_rectangle((68, 36, 112, 102), radius=22, fill=(59, 130, 246, 255))
+    d.arc((48, 62, 132, 128), start=0, end=180, fill=(147, 197, 253, 255), width=10)
+    d.line((90, 128, 90, 149), fill=(147, 197, 253, 255), width=10)
+    d.line((65, 149, 115, 149), fill=(147, 197, 253, 255), width=10)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    _CACHED_IOS_ICON_PNG = buf.getvalue()
+    return _CACHED_IOS_ICON_PNG
 
 
 def build_pair_uri(ip: str, ws_port: int, udp_port: int, token: str) -> str:
@@ -63,6 +93,7 @@ def create_app(
     on_tray_quit=None,
     state_hub: ServerStateHub | None = None,
     gui_mode: bool = False,
+    tls_bundle: TlsBundle | None = None,
 ) -> FastAPI:
     app_cfg = cfg or load_config()
     controller = WindowsInputController(
@@ -245,6 +276,59 @@ a {{ color:#60a5fa; }}
     @app.get("/debug", response_class=HTMLResponse)
     async def debug_page() -> HTMLResponse:
         return HTMLResponse(WEB_DEBUG_PATH.read_text(encoding="utf-8"))
+
+    @app.get("/ios", response_class=HTMLResponse)
+    async def ios_app_page() -> HTMLResponse:
+        return HTMLResponse(IOS_APP_PATH.read_text(encoding="utf-8"))
+
+    @app.get("/ios-setup", response_class=HTMLResponse)
+    async def ios_setup_page(token: str = Query(default="")) -> HTMLResponse:
+        lan_ip = get_lan_ip()
+        tok = token.strip() or app_cfg.server.token
+        https_url = f"https://{lan_ip}:{app_cfg.server.https_port}/ios?token={quote(tok)}"
+        http_url = f"http://{lan_ip}:{app_cfg.server.ws_port}/ios?token={quote(tok)}"
+        html = (
+            IOS_SETUP_PATH.read_text(encoding="utf-8")
+            .replace("__HTTPS_APP_URL__", https_url)
+            .replace("__HTTP_APP_URL__", http_url)
+        )
+        return HTMLResponse(html)
+
+    @app.get("/manifest.json")
+    async def pwa_manifest() -> JSONResponse:
+        return JSONResponse(
+            {
+                "name": "VibeRemote",
+                "short_name": "VibeRemote",
+                "description": "Wi-Fi 无线触控板与本地 SenseVoice 语音控制器",
+                "start_url": "/ios",
+                "display": "standalone",
+                "background_color": "#0b0f17",
+                "theme_color": "#0b0f17",
+                "icons": [
+                    {
+                        "src": "/ios-icon.png",
+                        "sizes": "180x180",
+                        "type": "image/png",
+                    }
+                ],
+            }
+        )
+
+    @app.get("/ios-icon.png")
+    async def ios_icon() -> Response:
+        return Response(content=_render_ios_icon_png(), media_type="image/png")
+
+    @app.get("/cert/ca.crt")
+    async def download_ca_cert() -> Response:
+        bundle = tls_bundle
+        if bundle is None or not bundle.ca_cert_path.exists():
+            bundle = ensure_tls_bundle(get_lan_ip())
+        return Response(
+            content=bundle.ca_cert_path.read_bytes(),
+            media_type="application/x-x509-ca-cert",
+            headers={"Content-Disposition": 'attachment; filename="VibeRemote-CA.crt"'},
+        )
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(default="")) -> None:
@@ -532,6 +616,34 @@ def cli() -> None:
         cfg.server.start_minimized = True
 
     server_ref: list[uvicorn.Server] = []
+    https_server_ref: list[uvicorn.Server] = []
+    lan_ip = get_lan_ip()
+    tls_bundle: TlsBundle | None = None
+    if cfg.server.enable_https:
+        try:
+            tls_bundle = ensure_tls_bundle(lan_ip)
+        except Exception as exc:
+            logger.warning("生成本地 HTTPS 证书失败（iOS 仍可使用 HTTP 基础版）: %s", exc)
+
+    def start_https_companion(app_instance: FastAPI) -> threading.Thread | None:
+        if tls_bundle is None or not cfg.server.enable_https:
+            return None
+        https_cfg = uvicorn.Config(
+            app_instance,
+            host=cfg.server.host,
+            port=cfg.server.https_port,
+            ssl_certfile=str(tls_bundle.server_cert_path),
+            ssl_keyfile=str(tls_bundle.server_key_path),
+            lifespan="off",
+            log_level="warning",
+            log_config=None,
+        )
+        https_srv = uvicorn.Server(https_cfg)
+        https_server_ref.append(https_srv)
+        t = threading.Thread(target=https_srv.run, name="vibe-uvicorn-https", daemon=True)
+        t.start()
+        return t
+
     use_gui = (not args.cli) and sys.platform == "win32"
 
     if use_gui:
@@ -543,28 +655,34 @@ def cli() -> None:
 
     if not use_gui:
         def request_shutdown() -> None:
-            if server_ref:
-                server_ref[0].should_exit = True
+            for s in (*server_ref, *https_server_ref):
+                s.should_exit = True
 
         app = create_app(
             cfg,
             auto_download_model=not args.no_download,
             on_tray_quit=request_shutdown,
             gui_mode=False,
+            tls_bundle=tls_bundle,
         )
+        start_https_companion(app)
         uv_config = uvicorn.Config(
             app, host=cfg.server.host, port=cfg.server.ws_port, log_level="warning", log_config=None
         )
         server = uvicorn.Server(uv_config)
         server_ref.append(server)
-        server.run()
+        try:
+            server.run()
+        finally:
+            for s in https_server_ref:
+                s.should_exit = True
         return
 
     hub = ServerStateHub()
 
     def request_gui_shutdown() -> None:
-        if server_ref:
-            server_ref[0].should_exit = True
+        for s in (*server_ref, *https_server_ref):
+            s.should_exit = True
         hub.request_quit()
 
     app = create_app(
@@ -573,6 +691,7 @@ def cli() -> None:
         on_tray_quit=request_gui_shutdown,
         state_hub=hub,
         gui_mode=True,
+        tls_bundle=tls_bundle,
     )
     uv_config = uvicorn.Config(
         app, host=cfg.server.host, port=cfg.server.ws_port, log_level="warning", log_config=None
@@ -582,11 +701,12 @@ def cli() -> None:
 
     server_thread = threading.Thread(target=server.run, name="vibe-uvicorn", daemon=True)
     server_thread.start()
+    https_thread = start_https_companion(app)
 
-    lan_ip = get_lan_ip()
     pair_uri = build_pair_uri(lan_ip, cfg.server.ws_port, cfg.server.udp_port, cfg.server.token)
     pair_url = f"http://{lan_ip}:{cfg.server.ws_port}/pair"
-    debug_url = f"http://{lan_ip}:{cfg.server.ws_port}/debug?token={cfg.server.token}"
+    ios_setup_url = f"http://{lan_ip}:{cfg.server.ws_port}/ios-setup?token={quote(cfg.server.token)}"
+    debug_url = f"http://{lan_ip}:{cfg.server.ws_port}/debug?token={quote(cfg.server.token)}"
 
     gui = VibeRemoteDesktopApp(
         cfg=cfg,
@@ -594,6 +714,7 @@ def cli() -> None:
         lan_ip=lan_ip,
         pair_uri=pair_uri,
         pair_url=pair_url,
+        ios_setup_url=ios_setup_url,
         debug_url=debug_url,
         on_quit=request_gui_shutdown,
         start_minimized=cfg.server.start_minimized,
@@ -601,8 +722,11 @@ def cli() -> None:
     try:
         gui.run()
     finally:
-        server.should_exit = True
+        for s in (*server_ref, *https_server_ref):
+            s.should_exit = True
         server_thread.join(timeout=2.0)
+        if https_thread is not None:
+            https_thread.join(timeout=1.5)
 
 
 if __name__ == "__main__":

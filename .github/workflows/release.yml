@@ -83,6 +83,8 @@ jobs:
             --name VibeRemote `
             --icon vibe_server/viberemote.ico `
             --add-data "vibe_server/web_debug.html;vibe_server" `
+            --add-data "vibe_server/ios_app.html;vibe_server" `
+            --add-data "vibe_server/ios_setup.html;vibe_server" `
             --add-data "vibe_server/viberemote.ico;vibe_server" `
             --collect-all sherpa_onnx `
             --collect-all sherpa_onnx_core `
@@ -90,6 +92,7 @@ jobs:
             --collect-all pystray `
             --collect-all PIL `
             --collect-all customtkinter `
+            --collect-all cryptography `
             --hidden-import pystray._win32 `
             --hidden-import uvicorn.logging `
             --hidden-import uvicorn.loops.auto `

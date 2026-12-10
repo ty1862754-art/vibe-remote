@@ -230,3 +230,51 @@ def test_save_and_reload_config(tmp_path) -> None:
     assert reloaded.llm_polish.model == "deepseek-chat"
 
 
+def test_tls_bundle_and_ios_pwa_endpoints(tmp_path) -> None:
+    from cryptography import x509
+
+    from vibe_server.tls_certs import ensure_tls_bundle
+
+    bundle = ensure_tls_bundle("192.168.10.25", certs_dir=tmp_path)
+    assert bundle.ca_cert_path.exists()
+    assert bundle.server_cert_path.exists()
+    assert bundle.server_key_path.exists()
+
+    leaf = x509.load_pem_x509_certificate(bundle.server_cert_path.read_bytes())
+    validity_days = (leaf.not_valid_after_utc - leaf.not_valid_before_utc).days
+    # Apple iOS rejects leaf certificates with validity > 825 days
+    assert validity_days <= 825
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    san_ips = {str(ip) for ip in san.get_values_for_type(x509.IPAddress)}
+    assert "192.168.10.25" in san_ips
+    assert "127.0.0.1" in san_ips
+
+    # Changing LAN IP should keep the exact same Root CA so iPhone never needs to reinstall CA
+    ca_bytes_before = bundle.ca_cert_path.read_bytes()
+    bundle2 = ensure_tls_bundle("10.0.0.88", certs_dir=tmp_path)
+    assert bundle2.ca_cert_path.read_bytes() == ca_bytes_before
+    leaf2 = x509.load_pem_x509_certificate(bundle2.server_cert_path.read_bytes())
+    san2_ips = {str(ip) for ip in leaf2.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.IPAddress)}
+    assert "10.0.0.88" in san2_ips
+
+    cfg = AppConfig(server=ServerConfig(token="777888", enable_overlay=False, enable_tray=False))
+    app = create_app(cfg, skip_asr_load=True, start_udp=False, tls_bundle=bundle2)
+    with TestClient(app) as client:
+        assert client.get("/ios").status_code == 200
+        setup_resp = client.get("/ios-setup?token=777888")
+        assert setup_resp.status_code == 200
+        assert ":8767/ios?token=777888" in setup_resp.text
+
+        manifest = client.get("/manifest.json")
+        assert manifest.status_code == 200
+        assert manifest.json()["display"] == "standalone"
+
+        icon = client.get("/ios-icon.png")
+        assert icon.status_code == 200
+        assert icon.headers["content-type"] == "image/png"
+
+        ca_resp = client.get("/cert/ca.crt")
+        assert ca_resp.status_code == 200
+        assert b"BEGIN CERTIFICATE" in ca_resp.content
+
+

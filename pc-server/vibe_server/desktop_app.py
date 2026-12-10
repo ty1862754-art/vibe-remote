@@ -83,6 +83,8 @@ def _allow_windows_firewall_uac() -> None:
     cmd = (
         'New-NetFirewallRule -DisplayName "VibeRemote WS" -Direction Inbound -Protocol TCP '
         '-LocalPort 8765 -Action Allow -ErrorAction SilentlyContinue; '
+        'New-NetFirewallRule -DisplayName "VibeRemote HTTPS" -Direction Inbound -Protocol TCP '
+        '-LocalPort 8767 -Action Allow -ErrorAction SilentlyContinue; '
         'New-NetFirewallRule -DisplayName "VibeRemote UDP" -Direction Inbound -Protocol UDP '
         '-LocalPort 8766 -Action Allow -ErrorAction SilentlyContinue'
     )
@@ -175,6 +177,7 @@ class VibeRemoteDesktopApp:
         lan_ip: str,
         pair_uri: str,
         pair_url: str,
+        ios_setup_url: str = "",
         debug_url: str,
         on_quit: Callable[[], None],
         start_minimized: bool = False,
@@ -184,6 +187,7 @@ class VibeRemoteDesktopApp:
         self.lan_ip = lan_ip
         self.pair_uri = pair_uri
         self.pair_url = pair_url
+        self.ios_setup_url = ios_setup_url or pair_url
         self.debug_url = debug_url
         self.on_quit = on_quit
         self.start_minimized = start_minimized
@@ -193,8 +197,8 @@ class VibeRemoteDesktopApp:
 
         self.root = ctk.CTk()
         self.root.title(f"VibeRemote v{__version__}")
-        self.root.geometry("880x600")
-        self.root.minsize(820, 560)
+        self.root.geometry("880x620")
+        self.root.minsize(820, 580)
         self.root.configure(fg_color=BG_DARK)
 
         ico_path = _resource_path("viberemote.ico")
@@ -206,7 +210,8 @@ class VibeRemoteDesktopApp:
         _apply_dark_titlebar(self.root)
 
         self.overlay = IntegratedOverlay(self.root, enabled=cfg.server.enable_overlay)
-        self._qr_ctk_image = ctk.CTkImage(light_image=_make_qr_pil_image(pair_uri, 200), size=(200, 200))
+        self._qr_android_image = ctk.CTkImage(light_image=_make_qr_pil_image(pair_uri, 192), size=(192, 192))
+        self._qr_ios_image = ctk.CTkImage(light_image=_make_qr_pil_image(self.ios_setup_url, 192), size=(192, 192))
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_button)
@@ -219,7 +224,7 @@ class VibeRemoteDesktopApp:
 
     def _center_window(self) -> None:
         self.root.update_idletasks()
-        w, h = 880, 600
+        w, h = 880, 620
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
@@ -341,26 +346,40 @@ class VibeRemoteDesktopApp:
             text="手机扫码一键连接",
             font=("Microsoft YaHei UI", 15, "bold"),
             text_color=TEXT_PRIMARY,
-        ).pack(pady=(16, 4))
+        ).pack(pady=(12, 6))
 
-        ctk.CTkLabel(
+        self.qr_mode_seg = ctk.CTkSegmentedButton(
             qr_card,
-            text="确保手机与电脑在同一 Wi-Fi 下",
+            values=["Android 扫码", "iPhone / iOS"],
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg_color=ELEVATED_DARK,
+            selected_color=ACCENT_BLUE,
+            unselected_color=ELEVATED_DARK,
+            command=self._on_switch_qr_mode,
+        )
+        self.qr_mode_seg.set("Android 扫码")
+        self.qr_mode_seg.pack(padx=16, pady=(0, 6), fill="x")
+
+        self.qr_sub_label = ctk.CTkLabel(
+            qr_card,
+            text="用 VibeRemote 安卓 App 扫码连接",
             font=("Microsoft YaHei UI", 11),
             text_color=TEXT_MUTED,
-        ).pack(pady=(0, 10))
+        )
+        self.qr_sub_label.pack(pady=(0, 6))
 
         qr_wrap = ctk.CTkFrame(qr_card, fg_color="#FFFFFF", corner_radius=14)
-        qr_wrap.pack(pady=4)
-        ctk.CTkLabel(qr_wrap, text="", image=self._qr_ctk_image).pack(padx=10, pady=10)
+        qr_wrap.pack(pady=2)
+        self.qr_img_label = ctk.CTkLabel(qr_wrap, text="", image=self._qr_android_image)
+        self.qr_img_label.pack(padx=9, pady=9)
 
         info_box = ctk.CTkFrame(qr_card, fg_color=ELEVATED_DARK, corner_radius=12)
-        info_box.pack(fill="x", padx=16, pady=(12, 8))
+        info_box.pack(fill="x", padx=16, pady=(10, 6))
 
         ctk.CTkLabel(
             info_box,
-            text=f"IP: {self.lan_ip}   端口: {self.cfg.server.ws_port}/{self.cfg.server.udp_port}",
-            font=("Consolas", 11),
+            text=f"IP: {self.lan_ip}  HTTP:{self.cfg.server.ws_port}  HTTPS:{self.cfg.server.https_port}",
+            font=("Consolas", 10),
             text_color=TEXT_MUTED,
         ).pack(pady=(8, 2))
 
@@ -593,6 +612,14 @@ class VibeRemoteDesktopApp:
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
+
+    def _on_switch_qr_mode(self, value: str) -> None:
+        if "iPhone" in value or "iOS" in value:
+            self.qr_img_label.configure(image=self._qr_ios_image)
+            self.qr_sub_label.configure(text="用 iPhone 相机扫码，信任证书并添加到主屏幕")
+        else:
+            self.qr_img_label.configure(image=self._qr_android_image)
+            self.qr_sub_label.configure(text="用 VibeRemote 安卓 App 扫码连接")
 
     def _copy_token(self) -> None:
         self.root.clipboard_clear()

@@ -7,6 +7,7 @@ __pycache__/
 pc-server/config.toml
 pc-server/models/
 pc-server/updates/
+pc-server/certs/
 pc-server/build/
 pc-server/dist/
 pc-server/*.spec

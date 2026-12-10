@@ -4,6 +4,9 @@
 host = "0.0.0.0"
 ws_port = 8765
 udp_port = 8766
+# iOS PWA 专用 HTTPS 端口（用于 iPhone Safari 麦克风录音与 wss 连接）
+https_port = 8767
+enable_https = true
 # 留空则每次启动自动生成，或填写固定 6 位数字方便手机自动重连
 token = ""
 # 是否显示屏幕底部非抢焦点的状态小浮窗

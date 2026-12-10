@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>VibeRemote iPhone 配置向导</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: #0b0f17;
+      color: #f3f4f6;
+      padding: calc(18px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom));
+      line-height: 1.55;
+    }
+    .wrap { max-width: 460px; margin: 0 auto; }
+    .hero {
+      text-align: center;
+      margin-bottom: 20px;
+    }
+    .badge {
+      display: inline-block;
+      background: rgba(59, 130, 246, 0.18);
+      color: #60a5fa;
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { color: #9ca3af; font-size: 13px; margin: 0; }
+    .card {
+      background: #141925;
+      border: 1px solid #2b3449;
+      border-radius: 16px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .step-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .num {
+      width: 24px; height: 24px; border-radius: 50%;
+      background: #3b82f6; color: #fff;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 13px; flex-shrink: 0;
+    }
+    .desc { color: #cbd5e1; font-size: 13px; margin: 0 0 12px; }
+    .desc b { color: #fff; }
+    .btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      text-decoration: none;
+      padding: 13px 16px;
+      border-radius: 12px;
+      font-size: 15px;
+      font-weight: 700;
+      color: #fff;
+      background: #3b82f6;
+      border: none;
+    }
+    .btn.green { background: #10b981; }
+    .btn.ghost {
+      background: #1e2536;
+      color: #cbd5e1;
+      border: 1px solid #2b3449;
+      font-size: 13px;
+      padding: 10px 14px;
+    }
+    .tip {
+      font-size: 12px;
+      color: #9ca3af;
+      margin-top: 8px;
+    }
+    .path {
+      background: #0b0f17;
+      border: 1px solid #262f44;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: #93c5fd;
+      margin-bottom: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <div class="badge">iOS 免签 PWA 版 · 永不掉签</div>
+      <h1>VibeRemote iPhone 向导</h1>
+      <p class="sub">只需在首次使用时信任一次本地证书，即可开启完整麦克风语音识别 + 微信式滑控浮层</p>
+    </div>
+
+    <div class="card">
+      <div class="step-title"><span class="num">1</span>下载并安装本地信任证书（仅首次需要）</div>
+      <p class="desc">iOS Safari 要求局域网必须走 <b>HTTPS</b> 才允许录音。请用 <b>Safari</b> 点击下方按钮下载证书描述文件：</p>
+      <a class="btn" href="/cert/ca.crt">下载 VibeRemote 本地证书 (.crt)</a>
+      <div class="tip">点击「允许」后，按下面两步启用信任：</div>
+      <div class="path" style="margin-top:8px;">
+        ① 打开 iPhone <b>设置 → 已下载描述文件</b>（或 通用 → VPN与设备管理）→ 安装<br/>
+        ② 打开 <b>设置 → 通用 → 关于本机 → 证书信任设置</b> → 打开 <b>VibeRemote Local Root CA</b> 开关
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="step-title"><span class="num">2</span>打开全功能 iOS 应用（HTTPS）</div>
+      <p class="desc">信任完成后，点击下方按钮进入 HTTPS 全功能版，支持 <b>实时语音识别 + 左上取消 / 右上编辑 + 触控板滚轮</b>：</p>
+      <a id="openHttpsBtn" class="btn green" href="__HTTPS_APP_URL__">打开 VibeRemote iOS 版 (HTTPS)</a>
+    </div>
+
+    <div class="card">
+      <div class="step-title"><span class="num">3</span>添加到主屏幕（像原生 App 一样全屏用）</div>
+      <p class="desc">进入后点击 Safari 底部中间的 <b>分享图标 ⬆️ → 「添加到主屏幕」</b>，桌面就会出现蓝色麦克风图标，以后直接点图标全屏秒连！</p>
+      <a class="btn ghost" href="__HTTP_APP_URL__">暂不装证书，先用 HTTP 基础版（可控鼠+手机键盘语音）</a>
+    </div>
+  </div>
+</body>
+</html>

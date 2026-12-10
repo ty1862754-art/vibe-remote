@@ -1,0 +1,1267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="VibeRemote" />
+  <meta name="theme-color" content="#0b0f17" />
+  <link rel="apple-touch-icon" href="/ios-icon.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>VibeRemote</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #141925;
+      --elevated: #1e2536;
+      --border: #2b3449;
+      --blue: #3b82f6;
+      --green: #10b981;
+      --emerald: #2ec866;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --purple: #8b5cf6;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+    }
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      overscroll-behavior: none;
+    }
+    #app {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      height: 100dvh;
+      padding: calc(8px + env(safe-area-inset-top)) 12px calc(10px + env(safe-area-inset-bottom));
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    /* Top status bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      flex-shrink: 0;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--red);
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--green); }
+    .dot.connecting { background: var(--amber); }
+    .top-info { flex: 1; min-width: 0; }
+    .top-title {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .top-sub {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .icon-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--text);
+      font-size: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    /* Chips row */
+    .chips {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip {
+      padding: 6px 10px;
+      border-radius: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .chip.on-blue { background: rgba(59,130,246,0.22); border-color: var(--blue); color: #60a5fa; }
+    .chip.on-purple { background: rgba(139,92,246,0.22); border-color: var(--purple); color: #a78bfa; }
+    .chip.on-amber { background: rgba(245,158,11,0.22); border-color: var(--amber); color: #fbbf24; }
+    .chip.on-green { background: rgba(16,185,129,0.22); border-color: var(--green); color: #34d399; }
+
+    /* Recent transcript bar */
+    .recent-bar {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      background: rgba(30,37,54,0.8);
+      flex-shrink: 0;
+    }
+    .recent-bar.show { display: flex; }
+    .recent-text {
+      flex: 1;
+      font-size: 12px;
+      color: #cbd5e1;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .mini-pill {
+      padding: 4px 8px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      flex-shrink: 0;
+    }
+    .mini-pill.red { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.6); color: #f87171; }
+    .mini-pill.blue { background: rgba(59,130,246,0.18); border-color: rgba(59,130,246,0.6); color: #60a5fa; }
+
+    /* Touchpad */
+    #touchpad {
+      flex: 1;
+      min-height: 120px;
+      border-radius: 18px;
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 18px;
+      touch-action: none;
+      position: relative;
+    }
+    .pad-hint {
+      color: rgba(156,163,175,0.55);
+      font-size: 12px;
+      line-height: 1.7;
+      pointer-events: none;
+    }
+
+    /* Direct text input */
+    .direct-row {
+      display: none;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .direct-row.show { display: flex; }
+    .direct-row input {
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 15px;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .direct-row button {
+      padding: 0 16px;
+      border-radius: 12px;
+      border: none;
+      background: var(--blue);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    /* Macro rows */
+    .macro-row {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .macro-btn {
+      flex: 1;
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .macro-btn.hl {
+      background: var(--elevated);
+      border-color: rgba(59,130,246,0.7);
+      color: #60a5fa;
+    }
+    .macro-btn:active { transform: scale(0.96); background: #263148; }
+
+    /* Big bottom PTT button */
+    #pttBtn {
+      height: 60px;
+      border-radius: 16px;
+      background: var(--blue);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      touch-action: none;
+      letter-spacing: 0.2px;
+    }
+    #pttBtn.offline { background: var(--elevated); color: var(--muted); }
+    #pttBtn.recording { background: var(--red); }
+    #pttBtn.transcribing { background: var(--amber); color: #111827; }
+
+    /* WeChat-style Fullscreen Voice Overlay */
+    #voiceOverlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 10, 14, 0.90);
+      display: none;
+      flex-direction: column;
+      justify-content: space-between;
+      z-index: 60;
+      touch-action: none;
+      pointer-events: none;
+    }
+    #voiceOverlay.show { display: flex; }
+    .vo-center {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 22px;
+      padding: calc(24px + env(safe-area-inset-top)) 24px 0;
+    }
+    .vo-bubble {
+      width: 100%;
+      min-height: 84px;
+      max-height: 200px;
+      overflow-y: auto;
+      border-radius: 20px;
+      background: rgba(26, 34, 46, 0.94);
+      border: 1px solid rgba(46, 200, 102, 0.55);
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-size: 18px;
+      line-height: 1.48;
+      color: #fff;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .vo-bubble.empty { color: var(--muted); font-size: 15px; }
+    .vo-bubble.cancel { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.75); }
+    .vo-bubble.edit { background: rgba(16,185,129,0.20); border-color: rgba(16,185,129,0.75); }
+
+    .vo-orb-wrap {
+      width: 92px;
+      height: 92px;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .vo-orb-glow {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(46,200,102,0.5) 0%, rgba(46,200,102,0) 72%);
+      animation: pulse 1.3s ease-in-out infinite alternate;
+    }
+    .vo-orb-core {
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      background: var(--emerald);
+      position: relative;
+      z-index: 1;
+      transition: background 0.15s;
+    }
+    #voiceOverlay.zone-cancel .vo-orb-core { background: var(--red); }
+    #voiceOverlay.zone-cancel .vo-orb-glow {
+      background: radial-gradient(circle, rgba(239,68,68,0.5) 0%, rgba(239,68,68,0) 72%);
+    }
+    #voiceOverlay.zone-edit .vo-orb-core { background: #22c55e; }
+    @keyframes pulse {
+      from { transform: scale(0.90); }
+      to { transform: scale(1.20); }
+    }
+    .vo-hint {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    #voiceOverlay.zone-cancel .vo-hint { color: #f87171; }
+    #voiceOverlay.zone-edit .vo-hint { color: #34d399; }
+
+    .vo-bottom {
+      position: relative;
+      height: 226px;
+      flex-shrink: 0;
+    }
+    .vo-pills {
+      display: flex;
+      gap: 22px;
+      padding: 4px 16px 0;
+      position: relative;
+      z-index: 2;
+    }
+    .vo-pill {
+      flex: 1;
+      height: 62px;
+      border-radius: 32px;
+      background: #23252b;
+      border: 1px solid #353944;
+      color: #fff;
+      font-size: 17px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+    }
+    .vo-pill.left { transform: rotate(-11deg); }
+    .vo-pill.right { transform: rotate(11deg); }
+    #voiceOverlay.zone-cancel .vo-pill.left {
+      background: var(--red);
+      border-color: rgba(255,255,255,0.45);
+      transform: rotate(-11deg) scale(1.09);
+    }
+    #voiceOverlay.zone-edit .vo-pill.right {
+      background: #16a34a;
+      border-color: rgba(255,255,255,0.45);
+      transform: rotate(11deg) scale(1.09);
+    }
+    .vo-dome {
+      position: absolute;
+      left: -22%;
+      right: -22%;
+      bottom: -145px;
+      height: 270px;
+      border-radius: 50%;
+      background: #7b808a;
+      transition: background 0.15s;
+    }
+    #voiceOverlay.zone-cancel .vo-dome,
+    #voiceOverlay.zone-edit .vo-dome {
+      background: #2a2d35;
+    }
+    .vo-dome-label {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: calc(26px + env(safe-area-inset-bottom));
+      text-align: center;
+      font-size: 15px;
+      font-weight: 700;
+      color: #111827;
+      z-index: 2;
+    }
+    #voiceOverlay.zone-cancel .vo-dome-label,
+    #voiceOverlay.zone-edit .vo-dome-label {
+      color: rgba(255,255,255,0.85);
+    }
+
+    /* Stealth OLED black overlay */
+    #stealthOverlay {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      display: none;
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: calc(36px + env(safe-area-inset-top));
+      z-index: 70;
+      touch-action: none;
+    }
+    #stealthOverlay.show { display: flex; }
+    .stealth-hint {
+      color: #3a3a3a;
+      font-size: 12px;
+      text-align: center;
+      line-height: 1.6;
+    }
+
+    /* Modals */
+    .modal-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.68);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 80;
+    }
+    .modal-bg.show { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 400px;
+      max-height: 84dvh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+    }
+    .modal h3 { margin: 0 0 12px; font-size: 17px; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+    .field input[type="text"], .field textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 15px;
+      font-family: inherit;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 10px 0;
+      font-size: 14px;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .btn-primary {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: none;
+      background: var(--blue);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .btn-green { background: #16a34a; }
+    .btn-ghost {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--text);
+      font-size: 14px;
+    }
+    .hist-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--elevated);
+      margin-bottom: 8px;
+      font-size: 13px;
+      line-height: 1.45;
+      cursor: pointer;
+    }
+    .https-warn {
+      display: none;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(245,158,11,0.16);
+      border: 1px solid rgba(245,158,11,0.5);
+      color: #fcd34d;
+      font-size: 12px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .https-warn.show { display: flex; }
+    .https-warn a {
+      color: #fff;
+      background: #d97706;
+      padding: 4px 9px;
+      border-radius: 7px;
+      text-decoration: none;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="topbar">
+      <div id="connDot" class="dot connecting"></div>
+      <div class="top-info" onclick="openSettings()">
+        <div id="statusText" class="top-title">正在连接电脑...</div>
+        <div id="subText" class="top-sub">iOS PWA · 按住底部说话（左上取消 · 右上编辑）</div>
+      </div>
+      <button class="icon-btn" onclick="openSettings()" aria-label="设置">⚙</button>
+    </div>
+
+    <div id="httpsWarn" class="https-warn">
+      <span>当前为 HTTP，iOS 限制调用麦克风</span>
+      <a href="/ios-setup">配 HTTPS 录音</a>
+    </div>
+
+    <div class="chips">
+      <div id="chipAutoEnter" class="chip on-blue" onclick="toggleAutoEnter()">自动回车</div>
+      <div id="chipPolish" class="chip" onclick="togglePolish()">AI润色</div>
+      <div id="chipStealth" class="chip" onclick="toggleStealth(true)">黑屏省电</div>
+      <div id="chipDirect" class="chip" onclick="toggleDirect()">打字框</div>
+    </div>
+
+    <div id="recentBar" class="recent-bar">
+      <div id="recentText" class="recent-text" onclick="openEditModal(lastTranscript)"></div>
+      <div class="mini-pill red" onclick="sendKeys(['ctrl','z'])">撤回</div>
+      <div id="histPill" class="mini-pill blue" onclick="openHistory()">历史(0)</div>
+    </div>
+
+    <div id="touchpad">
+      <div class="pad-hint">
+        单指滑动移光标 · 轻点左键 · 双击按住拖拽<br/>
+        双指滑动滚轮 · 双指轻点右键 · 三指中键
+      </div>
+    </div>
+
+    <div id="directRow" class="direct-row">
+      <input id="directInput" type="text" placeholder="可用 iPhone 键盘或系统语音打字后发送..." />
+      <button onclick="sendDirectInput()">发送</button>
+    </div>
+
+    <div class="macro-row">
+      <div class="macro-btn" style="flex:1.2" onclick="sendClick('left','click')">左键</div>
+      <div class="macro-btn" style="flex:1.2" onclick="sendClick('right','click')">右键</div>
+      <div class="macro-btn hl" style="flex:1.1" onclick="sendKeys(['enter'])">Enter</div>
+      <div class="macro-btn" onclick="sendKeys(['ctrl','z'])">撤销</div>
+      <div class="macro-btn" style="flex:0.9" onclick="sendKeys(['esc'])">Esc</div>
+    </div>
+
+    <div class="macro-row">
+      <div class="macro-btn" onclick="sendKeys(['tab'])">Tab</div>
+      <div class="macro-btn" onclick="sendKeys(['backspace'])">退格</div>
+      <div class="macro-btn hl" style="flex:1.25" onclick="sendKeys(['win','tab'])">Win+Tab</div>
+      <div class="macro-btn" style="flex:1.15" onclick="sendKeys(['alt','tab'])">Alt+Tab</div>
+      <div class="macro-btn" style="flex:1.1" onclick="sendKeys(['ctrl','enter'])">Ctrl+↵</div>
+    </div>
+
+    <div id="pttBtn" class="offline">连接中...</div>
+  </div>
+
+  <!-- WeChat-style live recording overlay -->
+  <div id="voiceOverlay">
+    <div class="vo-center">
+      <div id="voBubble" class="vo-bubble empty">正在聆听，请直接说话...</div>
+      <div class="vo-orb-wrap">
+        <div class="vo-orb-glow"></div>
+        <div class="vo-orb-core"></div>
+      </div>
+      <div id="voHint" class="vo-hint">松开直接发送到电脑 · 左上取消 · 右上编辑</div>
+    </div>
+    <div class="vo-bottom">
+      <div id="voPills" class="vo-pills">
+        <div class="vo-pill left">取消</div>
+        <div class="vo-pill right">编辑</div>
+      </div>
+      <div class="vo-dome"></div>
+      <div id="voDomeLabel" class="vo-dome-label">松开发送</div>
+    </div>
+  </div>
+
+  <!-- OLED black screen overlay -->
+  <div id="stealthOverlay">
+    <div class="stealth-hint">黑屏防误触模式已开启<br/>双击屏幕任意位置退出</div>
+  </div>
+
+  <!-- Edit recognized text modal -->
+  <div id="editModalBg" class="modal-bg">
+    <div class="modal">
+      <h3>编辑语音识别内容</h3>
+      <div class="field">
+        <textarea id="editTextarea" rows="4" placeholder="修改识别文字后发送到电脑光标处"></textarea>
+      </div>
+      <div class="switch-row">
+        <span>发送后自动按回车</span>
+        <input id="editAutoEnter" type="checkbox" checked />
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeEditModal()">取消</button>
+        <button class="btn-primary btn-green" onclick="confirmEditSend()">发送到电脑</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- History modal -->
+  <div id="histModalBg" class="modal-bg" onclick="if(event.target===this)closeHistory()">
+    <div class="modal">
+      <h3>最近语音历史（点击重发）</h3>
+      <div id="histList"></div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeHistory()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings modal -->
+  <div id="settingsModalBg" class="modal-bg" onclick="if(event.target===this)closeSettings()">
+    <div class="modal">
+      <h3>VibeRemote iOS 设置</h3>
+      <div class="field">
+        <label>6 位配对码 Token</label>
+        <input id="setToken" type="text" placeholder="在电脑端主界面查看" />
+      </div>
+      <div class="field">
+        <label>触控板灵敏度：<span id="sensVal">1.8</span>x</label>
+        <input id="setSens" type="range" min="0.6" max="3.2" step="0.1" style="width:100%" oninput="document.getElementById('sensVal').textContent=this.value" />
+      </div>
+      <div class="switch-row">
+        <span>反转滚轮方向（自然滚动）</span>
+        <input id="setNaturalScroll" type="checkbox" />
+      </div>
+      <div style="margin-top:12px;">
+        <a href="/ios-setup" style="color:#60a5fa;font-size:13px;text-decoration:none;">查看 HTTPS 证书与「添加到主屏幕」向导 →</a>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-ghost" onclick="closeSettings()">取消</button>
+        <button class="btn-primary" onclick="saveSettings()">保存并重连</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const LS_KEY = "viberemote_ios_v1";
+    const urlParams = new URLSearchParams(location.search);
+
+    function loadPrefs() {
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(LS_KEY) || "{}"); } catch {}
+      const urlToken = (urlParams.get("token") || "").trim();
+      return {
+        token: urlToken || saved.token || "",
+        sensitivity: Number(saved.sensitivity || 1.8),
+        naturalScroll: saved.naturalScroll !== undefined ? !!saved.naturalScroll : true,
+        autoEnter: saved.autoEnter !== undefined ? !!saved.autoEnter : true,
+        llmPolish: !!saved.llmPolish,
+        history: Array.isArray(saved.history) ? saved.history.slice(0, 10) : [],
+      };
+    }
+
+    const prefs = loadPrefs();
+    function savePrefs() {
+      try { localStorage.setItem(LS_KEY, JSON.stringify(prefs)); } catch {}
+    }
+    if (urlParams.get("token")) savePrefs();
+
+    let ws = null;
+    let connected = false;
+    let asrReady = false;
+    let llmAvailable = false;
+    let lastTranscript = prefs.history[0] || "";
+    let reconnectTimer = null;
+    let heartbeatTimer = null;
+    let waitingEdit = false;
+
+    const micSupported = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+    if (!micSupported) {
+      document.getElementById("httpsWarn").classList.add("show");
+    }
+
+    function updateChips() {
+      const ae = document.getElementById("chipAutoEnter");
+      ae.className = "chip" + (prefs.autoEnter ? " on-blue" : "");
+      const pl = document.getElementById("chipPolish");
+      pl.textContent = llmAvailable ? "AI润色" : "AI润色(未配)";
+      pl.className = "chip" + (prefs.llmPolish && llmAvailable ? " on-purple" : "");
+    }
+
+    function updateRecentBar() {
+      const bar = document.getElementById("recentBar");
+      if (lastTranscript || prefs.history.length > 0) {
+        bar.classList.add("show");
+        document.getElementById("recentText").textContent = lastTranscript || prefs.history[0] || "";
+        document.getElementById("histPill").textContent = `历史(${prefs.history.length})`;
+      }
+    }
+
+    function setConnUi(state, msg) {
+      const dot = document.getElementById("connDot");
+      dot.className = "dot " + (state === "ok" ? "ok" : state === "connecting" ? "connecting" : "");
+      document.getElementById("statusText").textContent = msg;
+      const ptt = document.getElementById("pttBtn");
+      if (!isRecording && !waitingEdit) {
+        if (state === "ok") {
+          ptt.className = "";
+          ptt.textContent = micSupported ? "按住说话  (左上取消 · 右上编辑)" : "按住说话 (需先配置 HTTPS 证书)";
+        } else {
+          ptt.className = "offline";
+          ptt.textContent = "未连接电脑 · 点右上角设置配对码";
+        }
+      }
+    }
+
+    function connectWs() {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+      if (ws) { try { ws.close(); } catch {} ws = null; }
+
+      if (!prefs.token) {
+        connected = false;
+        setConnUi("off", "请点右上角填入 6 位配对码");
+        return;
+      }
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${proto}//${location.host}/ws?token=${encodeURIComponent(prefs.token)}`;
+      setConnUi("connecting", "正在连接电脑...");
+
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        connected = true;
+        setConnUi("ok", "已连接电脑");
+        heartbeatTimer = setInterval(() => sendJson({ type: "ping" }), 10000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== "string") return;
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+
+        if (msg.type === "hello") {
+          asrReady = !!msg.asr_ready;
+          llmAvailable = !!msg.llm_polish_enabled;
+          updateChips();
+          setConnUi("ok", asrReady ? "已连接 · SenseVoice 就绪" : "已连接 · 模型加载中...");
+        } else if (msg.type === "pong") {
+          if (msg.asr_ready && !asrReady) {
+            asrReady = true;
+            setConnUi("ok", "已连接 · SenseVoice 就绪");
+          }
+        } else if (msg.type === "partial_transcript") {
+          if (msg.text && isRecording) {
+            setOverlayBubble(msg.text, false);
+          }
+        } else if (msg.type === "status") {
+          if (msg.state === "idle" || msg.state === "error") {
+            waitingEdit = false;
+            hideVoiceOverlay();
+            setConnUi("ok", msg.message || "已连接电脑");
+          } else if (msg.state === "transcribing") {
+            const ptt = document.getElementById("pttBtn");
+            ptt.className = "transcribing";
+            ptt.textContent = "正在识别...";
+          }
+        } else if (msg.type === "transcript") {
+          waitingEdit = false;
+          hideVoiceOverlay();
+          const finalText = (msg.final_text || "").trim();
+          if (finalText) {
+            prefs.history = [finalText, ...prefs.history.filter(x => x !== finalText)].slice(0, 10);
+            savePrefs();
+          }
+          if (msg.mode === "edit") {
+            setConnUi("ok", "已识别，请编辑后发送");
+            if (finalText) openEditModal(finalText);
+          } else {
+            lastTranscript = finalText || lastTranscript;
+            updateRecentBar();
+            setConnUi("ok", msg.latency_ms ? `已上屏 (${msg.latency_ms}ms)` : "已上屏");
+          }
+        }
+      };
+
+      ws.onclose = (ev) => {
+        connected = false;
+        waitingEdit = false;
+        hideVoiceOverlay();
+        if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+        if (ev.code === 4001) {
+          setConnUi("off", "配对码 Token 错误，请重新设置");
+        } else {
+          setConnUi("off", "已断开，正在重连...");
+          reconnectTimer = setTimeout(connectWs, 1800);
+        }
+      };
+
+      ws.onerror = () => {};
+    }
+
+    function sendJson(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(obj));
+      }
+    }
+    function sendClick(button, action) { sendJson({ type: "click", button, action }); }
+    function sendKeys(keys) { sendJson({ type: "key", keys }); }
+    function sendText(text, autoEnter) {
+      const clean = (text || "").trim();
+      if (!clean) return;
+      sendJson({ type: "text", text: clean, auto_enter: !!autoEnter });
+    }
+
+    function toggleAutoEnter() { prefs.autoEnter = !prefs.autoEnter; savePrefs(); updateChips(); }
+    function togglePolish() { prefs.llmPolish = !prefs.llmPolish; savePrefs(); updateChips(); }
+    function toggleDirect() {
+      const row = document.getElementById("directRow");
+      const chip = document.getElementById("chipDirect");
+      const show = !row.classList.contains("show");
+      row.classList.toggle("show", show);
+      chip.className = "chip" + (show ? " on-green" : "");
+      if (show) document.getElementById("directInput").focus();
+    }
+    function sendDirectInput() {
+      const el = document.getElementById("directInput");
+      if (!el.value.trim()) return;
+      sendText(el.value, prefs.autoEnter);
+      el.value = "";
+    }
+    document.getElementById("directInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendDirectInput();
+    });
+
+    // Stealth black screen (double tap to exit)
+    let lastStealthTap = 0;
+    function toggleStealth(on) {
+      document.getElementById("stealthOverlay").classList.toggle("show", on);
+      document.getElementById("chipStealth").className = "chip" + (on ? " on-amber" : "");
+    }
+    document.getElementById("stealthOverlay").addEventListener("touchend", (e) => {
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastStealthTap < 320) {
+        toggleStealth(false);
+        lastStealthTap = 0;
+      } else {
+        lastStealthTap = now;
+      }
+    }, { passive: false });
+
+    // Modals
+    function openEditModal(text) {
+      document.getElementById("editTextarea").value = text || "";
+      document.getElementById("editAutoEnter").checked = prefs.autoEnter;
+      document.getElementById("editModalBg").classList.add("show");
+      setTimeout(() => document.getElementById("editTextarea").focus(), 120);
+    }
+    function closeEditModal() { document.getElementById("editModalBg").classList.remove("show"); }
+    function confirmEditSend() {
+      const txt = document.getElementById("editTextarea").value.trim();
+      const ae = document.getElementById("editAutoEnter").checked;
+      if (txt) sendText(txt, ae);
+      closeEditModal();
+    }
+
+    function openHistory() {
+      const list = document.getElementById("histList");
+      list.innerHTML = "";
+      if (!prefs.history.length) {
+        list.innerHTML = '<div style="color:#9ca3af;font-size:13px;">暂无记录</div>';
+      } else {
+        prefs.history.forEach((item, idx) => {
+          const div = document.createElement("div");
+          div.className = "hist-item";
+          div.textContent = `${idx + 1}. ${item}`;
+          div.onclick = () => { sendText(item, prefs.autoEnter); closeHistory(); };
+          list.appendChild(div);
+        });
+      }
+      document.getElementById("histModalBg").classList.add("show");
+    }
+    function closeHistory() { document.getElementById("histModalBg").classList.remove("show"); }
+
+    function openSettings() {
+      document.getElementById("setToken").value = prefs.token;
+      document.getElementById("setSens").value = String(prefs.sensitivity);
+      document.getElementById("sensVal").textContent = String(prefs.sensitivity);
+      document.getElementById("setNaturalScroll").checked = prefs.naturalScroll;
+      document.getElementById("settingsModalBg").classList.add("show");
+    }
+    function closeSettings() { document.getElementById("settingsModalBg").classList.remove("show"); }
+    function saveSettings() {
+      prefs.token = document.getElementById("setToken").value.trim();
+      prefs.sensitivity = Number(document.getElementById("setSens").value || 1.8);
+      prefs.naturalScroll = document.getElementById("setNaturalScroll").checked;
+      savePrefs();
+      closeSettings();
+      connectWs();
+    }
+
+    // ==================== Touchpad (rAF-batched multi-touch) ====================
+    const pad = document.getElementById("touchpad");
+    let pendingDx = 0, pendingDy = 0, pendingSx = 0, pendingSy = 0, rafScheduled = false;
+    function flushMotion() {
+      rafScheduled = false;
+      if (pendingDx !== 0 || pendingDy !== 0) {
+        sendJson({ type: "move", dx: Number(pendingDx.toFixed(2)), dy: Number(pendingDy.toFixed(2)) });
+        pendingDx = 0; pendingDy = 0;
+      }
+      if (pendingSx !== 0 || pendingSy !== 0) {
+        sendJson({ type: "scroll", dx: Number(pendingSx.toFixed(2)), dy: Number(pendingSy.toFixed(2)) });
+        pendingSx = 0; pendingSy = 0;
+      }
+    }
+    function scheduleFlush() {
+      if (!rafScheduled) { rafScheduled = true; requestAnimationFrame(flushMotion); }
+    }
+
+    let padDownTime = 0, padLastTapUp = 0, padMaxTouches = 0, padTotalDist = 0, padDragging = false;
+    const padPrev = new Map();
+
+    pad.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      const count = e.touches.length;
+      if (padPrev.size === 0) {
+        padDownTime = Date.now();
+        padMaxTouches = count;
+        padTotalDist = 0;
+        if (count === 1 && (padDownTime - padLastTapUp) < 230) {
+          padDragging = true;
+          sendClick("left", "down");
+        }
+      } else {
+        padMaxTouches = Math.max(padMaxTouches, count);
+      }
+      for (const t of e.touches) {
+        padPrev.set(t.identifier, { x: t.clientX, y: t.clientY });
+      }
+    }, { passive: false });
+
+    pad.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      const count = e.touches.length;
+      padMaxTouches = Math.max(padMaxTouches, count);
+
+      if (count === 1 && padMaxTouches === 1) {
+        const t = e.touches[0];
+        const prev = padPrev.get(t.identifier) || { x: t.clientX, y: t.clientY };
+        const dx = t.clientX - prev.x;
+        const dy = t.clientY - prev.y;
+        padPrev.set(t.identifier, { x: t.clientX, y: t.clientY });
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0.1) {
+          padTotalDist += dist;
+          const accel = 1 + Math.pow(Math.min(dist / 16, 2.2), 1.15) * 0.55;
+          const scale = prefs.sensitivity * accel;
+          pendingDx += dx * scale;
+          pendingDy += dy * scale;
+          scheduleFlush();
+        }
+      } else if (count === 2) {
+        let sumDx = 0, sumDy = 0, n = 0;
+        for (const t of e.touches) {
+          const prev = padPrev.get(t.identifier);
+          padPrev.set(t.identifier, { x: t.clientX, y: t.clientY });
+          if (prev) { sumDx += t.clientX - prev.x; sumDy += t.clientY - prev.y; n++; }
+        }
+        if (n > 0) {
+          const avgDx = sumDx / n, avgDy = sumDy / n;
+          padTotalDist += Math.hypot(avgDx, avgDy);
+          const sign = prefs.naturalScroll ? 1 : -1;
+          pendingSx += avgDx * 3.5 * sign;
+          pendingSy += avgDy * 4.5 * sign;
+          scheduleFlush();
+        }
+      } else {
+        for (const t of e.touches) {
+          padPrev.set(t.identifier, { x: t.clientX, y: t.clientY });
+        }
+      }
+    }, { passive: false });
+
+    function finishPadTouch(cancelled) {
+      if (padDragging) {
+        sendClick("left", "up");
+        padDragging = false;
+        padLastTapUp = 0;
+      } else if (!cancelled) {
+        const now = Date.now();
+        if (now - padDownTime < 230 && padTotalDist < 20) {
+          if (padMaxTouches === 1) { sendClick("left", "click"); padLastTapUp = now; }
+          else if (padMaxTouches === 2) { sendClick("right", "click"); padLastTapUp = 0; }
+          else if (padMaxTouches >= 3) { sendClick("middle", "click"); padLastTapUp = 0; }
+        } else {
+          padLastTapUp = 0;
+        }
+      }
+      padPrev.clear();
+    }
+
+    pad.addEventListener("touchend", (e) => {
+      e.preventDefault();
+      if (e.touches.length === 0) finishPadTouch(false);
+    }, { passive: false });
+    pad.addEventListener("touchcancel", (e) => {
+      e.preventDefault();
+      finishPadTouch(true);
+    }, { passive: false });
+
+    // ==================== iOS Safari 16kHz PCM Audio + WeChat Overlay ====================
+    let audioCtx = null;
+    let micStream = null;
+    let mediaSource = null;
+    let scriptProc = null;
+    let isRecording = false;
+    let pttTouchId = null;
+    let pttStartX = 0, pttStartY = 0;
+    let currentZone = "send"; // send | cancel | edit
+
+    const voiceOverlay = document.getElementById("voiceOverlay");
+    const voBubble = document.getElementById("voBubble");
+    const voHint = document.getElementById("voHint");
+    const voDomeLabel = document.getElementById("voDomeLabel");
+    const voPills = document.getElementById("voPills");
+
+    function setOverlayBubble(text, isEmpty) {
+      voBubble.textContent = text;
+      voBubble.classList.toggle("empty", !!isEmpty);
+    }
+
+    function setOverlayZone(zone, forEditWait) {
+      currentZone = zone;
+      voiceOverlay.classList.remove("zone-cancel", "zone-edit");
+      voBubble.classList.remove("cancel", "edit");
+      voPills.style.visibility = forEditWait ? "hidden" : "visible";
+
+      if (forEditWait) {
+        voHint.textContent = "正在完成识别，即将打开编辑框...";
+        voDomeLabel.textContent = "识别中...";
+        return;
+      }
+      if (zone === "cancel") {
+        voiceOverlay.classList.add("zone-cancel");
+        voBubble.classList.add("cancel");
+        voHint.textContent = "松开手指，取消发送";
+        voDomeLabel.textContent = "松开取消";
+      } else if (zone === "edit") {
+        voiceOverlay.classList.add("zone-edit");
+        voBubble.classList.add("edit");
+        voHint.textContent = "松开手指，编辑识别文字后再发送";
+        voDomeLabel.textContent = "松开编辑";
+      } else {
+        voHint.textContent = "松开直接发送到电脑 · 左上取消 · 右上编辑";
+        voDomeLabel.textContent = "松开发送";
+      }
+    }
+
+    function showVoiceOverlay() {
+      setOverlayBubble("正在聆听，请直接说话...", true);
+      setOverlayZone("send", false);
+      voiceOverlay.classList.add("show");
+    }
+
+    function hideVoiceOverlay() {
+      voiceOverlay.classList.remove("show", "zone-cancel", "zone-edit");
+    }
+
+    function downsampleToPcm16(float32Buf, inputRate, targetRate) {
+      if (inputRate === targetRate) {
+        const out = new Int16Array(float32Buf.length);
+        for (let i = 0; i < float32Buf.length; i++) {
+          const s = Math.max(-1, Math.min(1, float32Buf[i]));
+          out[i] = s < 0 ? s * 32768 : s * 32767;
+        }
+        return out.buffer;
+      }
+      const ratio = inputRate / targetRate;
+      const outLen = Math.floor(float32Buf.length / ratio);
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const s0 = float32Buf[idx] || 0;
+        const s1 = float32Buf[idx + 1] || s0;
+        const val = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
+        out[i] = val < 0 ? val * 32768 : val * 32767;
+      }
+      return out.buffer;
+    }
+
+    function stopAudioGraph() {
+      if (scriptProc) { try { scriptProc.disconnect(); } catch {} scriptProc = null; }
+      if (mediaSource) { try { mediaSource.disconnect(); } catch {} mediaSource = null; }
+      if (micStream) {
+        try { micStream.getTracks().forEach(t => t.stop()); } catch {}
+        micStream = null;
+      }
+    }
+
+    async function startRecording() {
+      if (!connected) { openSettings(); return; }
+      if (!micSupported) {
+        if (confirm("iOS Safari 需要先信任本地 HTTPS 证书才能使用按住录音。\n\n点「确定」打开 1 分钟配置向导；点「取消」可先用底部打字框+iPhone键盘语音。")) {
+          location.href = "/ios-setup";
+        } else {
+          if (!document.getElementById("directRow").classList.contains("show")) toggleDirect();
+        }
+        return;
+      }
+
+      isRecording = true;
+      showVoiceOverlay();
+      const ptt = document.getElementById("pttBtn");
+      ptt.className = "recording";
+      ptt.textContent = "松开发送 · 左上取消 · 右上编辑";
+
+      // Resume/create AudioContext synchronously inside user gesture for iOS Safari
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === "suspended") {
+        try { await audioCtx.resume(); } catch {}
+      }
+
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+          video: false,
+        });
+      } catch (err) {
+        isRecording = false;
+        hideVoiceOverlay();
+        setConnUi("ok", "未获得麦克风权限");
+        return;
+      }
+
+      if (!isRecording) {
+        stopAudioGraph();
+        return;
+      }
+
+      sendJson({
+        type: "audio_start",
+        sample_rate: 16000,
+        auto_enter: prefs.autoEnter,
+        polish: prefs.llmPolish,
+      });
+
+      mediaSource = audioCtx.createMediaStreamSource(micStream);
+      scriptProc = audioCtx.createScriptProcessor(4096, 1, 1);
+      const srcRate = audioCtx.sampleRate;
+      scriptProc.onaudioprocess = (ev) => {
+        if (!isRecording || !ws || ws.readyState !== WebSocket.OPEN) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const pcmBuf = downsampleToPcm16(input, srcRate, 16000);
+        ws.send(pcmBuf);
+      };
+      mediaSource.connect(scriptProc);
+      scriptProc.connect(audioCtx.destination);
+    }
+
+    function finishRecording(zone) {
+      if (!isRecording) return;
+      isRecording = false;
+      stopAudioGraph();
+
+      if (zone === "cancel") {
+        hideVoiceOverlay();
+        sendJson({ type: "audio_cancel" });
+        setConnUi("ok", "已取消发送");
+      } else if (zone === "edit") {
+        waitingEdit = true;
+        setOverlayZone("edit", true);
+        sendJson({ type: "audio_end", mode: "edit" });
+      } else {
+        hideVoiceOverlay();
+        sendJson({ type: "audio_end", mode: "send" });
+      }
+    }
+
+    const pttBtn = document.getElementById("pttBtn");
+    pttBtn.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      if (pttTouchId !== null) return;
+      const t = e.changedTouches[0];
+      pttTouchId = t.identifier;
+      pttStartX = t.clientX;
+      pttStartY = t.clientY;
+      currentZone = "send";
+      startRecording();
+    }, { passive: false });
+
+    pttBtn.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      if (!isRecording || pttTouchId === null) return;
+      for (const t of e.touches) {
+        if (t.identifier === pttTouchId) {
+          const dx = t.clientX - pttStartX;
+          const dy = t.clientY - pttStartY;
+          let nextZone = "send";
+          if (dy < -72 && dx < -26) nextZone = "cancel";
+          else if (dy < -72 && dx > 26) nextZone = "edit";
+          if (nextZone !== currentZone) setOverlayZone(nextZone, false);
+          break;
+        }
+      }
+    }, { passive: false });
+
+    function onPttEnd(e) {
+      e.preventDefault();
+      if (pttTouchId === null) return;
+      let matched = false;
+      for (const t of e.changedTouches) {
+        if (t.identifier === pttTouchId) { matched = true; break; }
+      }
+      if (!matched) return;
+      const finalZone = currentZone;
+      pttTouchId = null;
+      finishRecording(finalZone);
+    }
+    pttBtn.addEventListener("touchend", onPttEnd, { passive: false });
+    pttBtn.addEventListener("touchcancel", (e) => {
+      e.preventDefault();
+      pttTouchId = null;
+      finishRecording("cancel");
+    }, { passive: false });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && !connected && prefs.token) {
+        connectWs();
+      } else if (document.visibilityState === "hidden" && isRecording) {
+        finishRecording("cancel");
+      }
+    });
+
+    updateChips();
+    updateRecentBar();
+    connectWs();
+  </script>
+</body>
+</html>
