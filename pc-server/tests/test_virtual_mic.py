@@ -3,9 +3,30 @@ from __future__ import annotations
 import numpy as np
 from fastapi.testclient import TestClient
 
-from vibe_server.config import AppConfig, ServerConfig, VirtualMicConfig, load_config, save_config
+from vibe_server.audio_stream import (
+    LoopbackDevice,
+    SystemAudioStreamer,
+    find_preferred_loopback_device,
+    process_loopback_pcm16,
+)
+from vibe_server.config import (
+    AppConfig,
+    ServerConfig,
+    VirtualMicConfig,
+    WirelessSpeakerConfig,
+    load_config,
+    save_config,
+)
 from vibe_server.main import create_app
-from vibe_server.protocol import UdpMicPacket, encode_udp_mic_packet, parse_udp_packet
+from vibe_server.protocol import (
+    UdpMicPacket,
+    UdpSpeakerPacket,
+    UdpSpeakerRegisterPacket,
+    encode_udp_mic_packet,
+    encode_udp_speaker_packet,
+    parse_udp_packet,
+    parse_udp_speaker_packet,
+)
 from vibe_server.virtual_mic import (
     AudioOutputDevice,
     JitterBuffer,
@@ -294,3 +315,115 @@ def test_owner_ip_isolation_blocks_other_device_udp_packets() -> None:
     # Owner IP is accepted
     engine.push_pcm16(pcm, sample_rate=48000, seq=1, source_ip="192.168.1.101")
     assert engine._jitter.packets_received == 1
+
+
+def test_speaker_packet_sreg_and_loopback_processing() -> None:
+    pcm = (np.arange(480, dtype="<i2") * 5).tobytes()
+    pkt = encode_udp_speaker_packet(channels=2, seq=17, sample_rate=48000, pcm16=pcm)
+    assert len(pkt) < 1200
+
+    decoded = parse_udp_speaker_packet(pkt)
+    assert decoded == UdpSpeakerPacket(channels=2, seq=17, sample_rate=48000, pcm16=pcm)
+
+    sreg = parse_udp_packet(b"SREG|654321")
+    assert sreg == UdpSpeakerRegisterPacket(token="654321")
+
+    # Stereo -> Mono downmix & knee soft limiting
+    stereo = np.array([[10000, 10000], [32767, 32767]], dtype="<i2").tobytes()
+    mono_bytes, lvl = process_loopback_pcm16(stereo, in_channels=2, out_channels=1, volume=1.5, muted=False)
+    mono_arr = np.frombuffer(mono_bytes, dtype="<i2")
+    assert mono_arr.size == 2
+    assert lvl > 0.5
+
+    # Muted loopback returns silence
+    sil_bytes, sil_lvl = process_loopback_pcm16(stereo, in_channels=2, out_channels=2, volume=1.0, muted=True)
+    assert np.all(np.frombuffer(sil_bytes, dtype="<i2") == 0)
+    assert sil_lvl == 0.0
+
+    # Preferred loopback device chooses default output first
+    devs = [
+        LoopbackDevice(1, "HDMI [Loopback]", 48000, 2, is_default=False),
+        LoopbackDevice(2, "Speaker (Realtek) [Loopback]", 48000, 2, is_default=True),
+    ]
+    assert find_preferred_loopback_device(devs) == devs[1]
+    assert find_preferred_loopback_device(devs, saved_name="HDMI") == devs[0]
+
+
+def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
+    cfg = AppConfig(
+        server=ServerConfig(token="445566", enable_overlay=False, enable_tray=False),
+        wireless_speaker=WirelessSpeakerConfig(
+            enabled=True, device_name="Speaker [Loopback]", volume=1.25, channels=2
+        ),
+    )
+    path = tmp_path / "config.toml"
+    save_config(cfg, path)
+    reloaded = load_config(path)
+    assert reloaded.wireless_speaker.device_name == "Speaker [Loopback]"
+    assert abs(reloaded.wireless_speaker.volume - 1.25) < 1e-5
+    assert reloaded.wireless_speaker.channels == 2
+
+    class _MockSpeakerStreamer(SystemAudioStreamer):
+        def refresh_devices(self):
+            self._devices = [LoopbackDevice(10, "Speaker (Realtek) [Loopback]", 48000, 2, is_default=True)]
+            self._selected_device = self._devices[0]
+            return list(self._devices)
+
+        def start(
+            self,
+            *,
+            device_name=None,
+            transport="udp",
+            channels=None,
+            owner_client_id=None,
+            owner_ip=None,
+            udp_target=None,
+            ws_sender=None,
+        ) -> bool:
+            self.refresh_devices()
+            if channels is not None:
+                self._out_channels = 2 if int(channels) >= 2 else 1
+            self._transport = transport
+            self._owner_client_id = owner_client_id
+            self._owner_ip = owner_ip
+            self._udp_target = udp_target
+            self._ws_sender = ws_sender
+            self._active = True
+            self._error = None
+            return True
+
+    mock_spk = _MockSpeakerStreamer(cfg.wireless_speaker)
+    app = create_app(cfg, skip_asr_load=True, start_udp=False, speaker_streamer=mock_spk)
+
+    with TestClient(app) as client:
+        resp = client.get("/speaker/status")
+        assert resp.status_code == 200
+        assert resp.json()["loopback_available"] is True
+
+        with client.websocket_connect("/ws?token=445566") as ws:
+            hello = ws.receive_json()
+            assert hello["wireless_speaker"]["loopback_available"] is True
+
+            ws.send_json({"type": "speaker_start", "transport": "ws", "channels": 2, "volume": 1.4})
+            started = ws.receive_json()
+            assert started["type"] == "speaker_status"
+            assert started["active"] is True
+            assert started["volume"] == 1.4
+
+            # Simulate a captured PC loopback block and confirm binary VS packet reaches WS client
+            sample_pcm = (np.ones((240, 2), dtype="<i2") * 8000).tobytes()
+            mock_spk._handle_captured_block(sample_pcm)
+            raw_bin = ws.receive_bytes()
+            parsed = parse_udp_speaker_packet(raw_bin)
+            assert parsed is not None
+            assert parsed.channels == 2
+            assert parsed.sample_rate == 48000
+
+            ws.send_json({"type": "speaker_stop"})
+            msg = ws.receive_json()
+            while msg["type"] == "speaker_telemetry":
+                msg = ws.receive_json()
+            assert msg["type"] == "speaker_status"
+            assert msg["active"] is False
+
+        assert mock_spk.is_active is False

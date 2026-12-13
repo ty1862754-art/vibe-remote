@@ -7,7 +7,7 @@ from datetime import datetime
 
 @dataclass(frozen=True)
 class UiEvent:
-    kind: str  # "log" | "clients" | "asr" | "mic" | "overlay" | "show_window" | "quit"
+    kind: str  # "log" | "clients" | "asr" | "mic" | "speaker" | "overlay" | "show_window" | "quit"
     payload: object = None
 
 
@@ -35,6 +35,9 @@ class ServerStateHub:
 
     def set_mic(self, status: dict) -> None:
         self.events.put(UiEvent("mic", status))
+
+    def set_speaker(self, status: dict) -> None:
+        self.events.put(UiEvent("speaker", status))
 
     def push_overlay(self, state: str, message: str = "", auto_hide_ms: int = 0) -> None:
         self.events.put(UiEvent("overlay", (state, message, auto_hide_ms)))

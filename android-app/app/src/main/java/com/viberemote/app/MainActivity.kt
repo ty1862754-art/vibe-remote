@@ -23,12 +23,14 @@ import com.viberemote.app.audio.AudioRecorder
 import com.viberemote.app.audio.MicRuntimeBridge
 import com.viberemote.app.audio.MicStreamService
 import com.viberemote.app.audio.WirelessMicStreamer
+import com.viberemote.app.audio.WirelessSpeakerPlayer
 import com.viberemote.app.haptic.HapticHelper
 import com.viberemote.app.model.ConfigStore
 import com.viberemote.app.model.ConnectionConfig
 import com.viberemote.app.model.MicAudioProfile
 import com.viberemote.app.model.MicScreenOffPolicy
 import com.viberemote.app.model.MicTransportMode
+import com.viberemote.app.model.WirelessAudioRole
 import com.viberemote.app.network.ConnectionState
 import com.viberemote.app.network.RemoteClient
 import com.viberemote.app.ui.AppWorkMode
@@ -41,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var client: RemoteClient
     private lateinit var audioRecorder: AudioRecorder
     private lateinit var wirelessMicStreamer: WirelessMicStreamer
+    private lateinit var wirelessSpeakerPlayer: WirelessSpeakerPlayer
 
     private val configState = mutableStateOf(ConnectionConfig())
     private val isRecordingState = mutableStateOf(false)
@@ -52,21 +55,23 @@ class MainActivity : ComponentActivity() {
     private val workModeState = mutableStateOf(AppWorkMode.TOUCHPAD)
 
     private val isMicStreamingState = mutableStateOf(false)
-    private val isMicMutedState = mutableStateOf(false)
+    private val isSpeakerStreamingState = mutableStateOf(false)
+    private val isAudioMutedState = mutableStateOf(false)
     private val localMicLevelState = mutableFloatStateOf(0f)
+    private val localSpeakerLevelState = mutableFloatStateOf(0f)
     private val activeMicSampleRateState = mutableIntStateOf(48000)
 
-    private var pendingStartWirelessMicAfterPermission = false
+    private var pendingStartWirelessAudioAfterPermission = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val wantWirelessMic = pendingStartWirelessMicAfterPermission
-        pendingStartWirelessMicAfterPermission = false
+        val wantAudio = pendingStartWirelessAudioAfterPermission
+        pendingStartWirelessAudioAfterPermission = false
         if (!granted) {
             Toast.makeText(this, "需要麦克风权限才能使用语音和无线麦克风", Toast.LENGTH_SHORT).show()
-        } else if (wantWirelessMic) {
-            startWirelessMic()
+        } else if (wantAudio) {
+            startWirelessAudio()
         }
     }
 
@@ -83,6 +88,7 @@ class MainActivity : ComponentActivity() {
         haptic = HapticHelper(this)
         audioRecorder = AudioRecorder(lifecycleScope)
         wirelessMicStreamer = WirelessMicStreamer(lifecycleScope)
+        wirelessSpeakerPlayer = WirelessSpeakerPlayer(lifecycleScope)
 
         client = RemoteClient(
             scope = lifecycleScope,
@@ -107,12 +113,15 @@ class MainActivity : ComponentActivity() {
                     Toast.makeText(this, msg.ifBlank { "服务端出错" }, Toast.LENGTH_SHORT).show()
                 }
             },
+            onSpeakerBinaryPacket = { pkt ->
+                wirelessSpeakerPlayer.enqueueWsPacket(pkt)
+            },
         )
 
         val saved = configStore.load()
         configState.value = saved
         MicRuntimeBridge.screenOffPolicy = saved.micScreenOffPolicy
-        bindMicServiceCallbacks()
+        bindAudioServiceCallbacks()
 
         if (saved.isValid) {
             client.connect(saved)
@@ -133,11 +142,13 @@ class MainActivity : ComponentActivity() {
                 val multiWin by isMultiWindowState
                 val mode by workModeState
                 val micStreaming by isMicStreamingState
-                val micMuted by isMicMutedState
+                val speakerStreaming by isSpeakerStreamingState
+                val audioMuted by isAudioMutedState
                 val micLevel by localMicLevelState
+                val speakerLevel by localSpeakerLevelState
                 val micSr by activeMicSampleRateState
 
-                // If Wi-Fi briefly drops and reconnects while wireless mic is active, re-sync PC stream
+                // Re-sync PC virtual mic if Wi-Fi briefly drops & reconnects
                 LaunchedEffect(serverStatus.connectionState, serverStatus.virtualMic.active) {
                     if (
                         serverStatus.connectionState == ConnectionState.CONNECTED &&
@@ -149,10 +160,28 @@ class MainActivity : ComponentActivity() {
                             transport = cfg.micTransport.wireValue,
                             deviceName = cfg.preferredMicDevice,
                             gain = cfg.micGain,
-                            muted = micMuted,
+                            muted = audioMuted,
                             noiseGateEnabled = cfg.micNoiseGateEnabled,
                             noiseGateDb = cfg.micNoiseGateDb,
                             jitterBufferMs = cfg.micJitterBufferMs,
+                        )
+                    }
+                }
+
+                // Re-sync PC wireless speaker if Wi-Fi briefly drops & reconnects
+                LaunchedEffect(serverStatus.connectionState, serverStatus.wirelessSpeaker.active) {
+                    if (
+                        serverStatus.connectionState == ConnectionState.CONNECTED &&
+                        speakerStreaming &&
+                        !serverStatus.wirelessSpeaker.active
+                    ) {
+                        client.sendSpeakerStart(
+                            transport = cfg.micTransport.wireValue,
+                            udpPort = wirelessSpeakerPlayer.localUdpPort,
+                            channels = cfg.speakerChannels,
+                            deviceName = cfg.preferredSpeakerDevice,
+                            volume = cfg.speakerVolume,
+                            muted = audioMuted,
                         )
                     }
                 }
@@ -169,24 +198,37 @@ class MainActivity : ComponentActivity() {
                     workMode = mode,
                     onWorkModeChange = { next -> workModeState.value = next },
                     isMicStreaming = micStreaming,
-                    isMicMuted = micMuted,
+                    isSpeakerStreaming = speakerStreaming,
+                    isAudioMuted = audioMuted,
                     localMicLevel = micLevel,
+                    localSpeakerLevel = speakerLevel,
                     activeMicSampleRate = micSr,
-                    onStartMic = { startWirelessMic() },
-                    onStopMic = { stopWirelessMic() },
-                    onToggleMicMute = { toggleWirelessMicMute() },
+                    onSelectAudioRole = { role -> selectAudioRole(role) },
+                    onStartAudio = { startWirelessAudio() },
+                    onStopAudio = { stopWirelessAudio() },
+                    onToggleAudioMute = { toggleWirelessAudioMute() },
                     onSelectMicDevice = { deviceName ->
                         val next = cfg.copy(preferredMicDevice = deviceName)
                         configState.value = next
                         configStore.save(next)
                         client.sendMicConfig(deviceName = deviceName)
-                        if (isMicStreamingState.value) {
-                            MicStreamService.update(this, isMicMutedState.value, deviceName)
-                        }
+                        updateForegroundServiceNotification()
                         haptic.tick()
                     },
                     onRefreshMicDevices = {
                         client.requestMicDevices()
+                        haptic.tick()
+                    },
+                    onSelectSpeakerDevice = { deviceName ->
+                        val next = cfg.copy(preferredSpeakerDevice = deviceName)
+                        configState.value = next
+                        configStore.save(next)
+                        client.sendSpeakerConfig(deviceName = deviceName)
+                        updateForegroundServiceNotification()
+                        haptic.tick()
+                    },
+                    onRefreshSpeakerDevices = {
+                        client.requestSpeakerDevices()
                         haptic.tick()
                     },
                     onUpdateMicGain = { gain ->
@@ -207,12 +249,27 @@ class MainActivity : ComponentActivity() {
                         configStore.save(next)
                         client.sendMicConfig(jitterBufferMs = ms)
                     },
-                    onSelectMicAudioProfile = { profile ->
-                        updateMicAudioProfile(profile)
+                    onUpdateSpeakerVolume = { vol ->
+                        val next = cfg.copy(speakerVolume = vol)
+                        configState.value = next
+                        configStore.save(next)
+                        client.sendSpeakerConfig(volume = vol)
                     },
-                    onSelectMicTransport = { transport ->
-                        updateMicTransport(transport)
+                    onUpdateSpeakerChannels = { ch ->
+                        val next = cfg.copy(speakerChannels = ch)
+                        configState.value = next
+                        configStore.save(next)
+                        client.sendSpeakerConfig(channels = ch)
+                        haptic.tick()
                     },
+                    onUpdateSpeakerBufferMs = { ms ->
+                        val next = cfg.copy(speakerBufferMs = ms)
+                        configState.value = next
+                        configStore.save(next)
+                        wirelessSpeakerPlayer.targetBufferMs = ms
+                    },
+                    onSelectMicAudioProfile = { profile -> updateMicAudioProfile(profile) },
+                    onSelectMicTransport = { transport -> updateAudioTransport(transport) },
                     onSelectMicScreenOffPolicy = { policy ->
                         val next = cfg.copy(micScreenOffPolicy = policy)
                         configState.value = next
@@ -268,18 +325,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun bindMicServiceCallbacks() {
+    private fun bindAudioServiceCallbacks() {
         MicRuntimeBridge.onNotificationToggleMute = {
-            runOnUiThread { toggleWirelessMicMute() }
+            runOnUiThread { toggleWirelessAudioMute() }
         }
         MicRuntimeBridge.onNotificationStop = {
-            runOnUiThread { stopWirelessMic() }
+            runOnUiThread { stopWirelessAudio() }
         }
         MicRuntimeBridge.onScreenOffAutoMute = { muted ->
-            runOnUiThread { setWirelessMicMuted(muted, updateServiceNotification = false) }
+            runOnUiThread { setWirelessAudioMuted(muted, updateServiceNotification = false) }
         }
         MicRuntimeBridge.onScreenOffAutoStop = {
-            runOnUiThread { stopWirelessMic() }
+            runOnUiThread { stopWirelessAudio() }
         }
     }
 
@@ -295,10 +352,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val cfg = configState.value
+        // In Speaker-only mode, let Android volume keys adjust speaker volume naturally!
+        if (isSpeakerStreamingState.value && !isMicStreamingState.value) {
+            return super.onKeyDown(keyCode, event)
+        }
         // When wireless mic is active, Volume-Down acts as an instant tactile mute toggle
         if (isMicStreamingState.value && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (event?.repeatCount == 0) {
-                toggleWirelessMicMute()
+                toggleWirelessAudioMute()
             }
             return true
         }
@@ -326,6 +387,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isSpeakerStreamingState.value && !isMicStreamingState.value) {
+            return super.onKeyUp(keyCode, event)
+        }
         if (isMicStreamingState.value && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             return true
         }
@@ -344,8 +408,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startWirelessMic() {
-        if (isMicStreamingState.value) return
+    private fun selectAudioRole(role: WirelessAudioRole) {
+        val prev = configState.value.audioRole
+        if (prev == role) return
+        val wasRunning = isMicStreamingState.value || isSpeakerStreamingState.value
+        val next = configState.value.copy(audioRole = role)
+        configState.value = next
+        configStore.save(next)
+        haptic.tick()
+        if (wasRunning) {
+            stopWirelessAudio(silentFeedback = true)
+            startWirelessAudio()
+        }
+    }
+
+    private fun startWirelessAudio() {
+        val cfg = configState.value
+        val role = cfg.audioRole
+        val wantMic = role == WirelessAudioRole.MIC_ONLY || role == WirelessAudioRole.DUPLEX
+        val wantSpeaker = role == WirelessAudioRole.SPEAKER_ONLY || role == WirelessAudioRole.DUPLEX
+
+        if (isMicStreamingState.value || isSpeakerStreamingState.value) {
+            stopWirelessAudio(silentFeedback = true)
+        }
 
         if (client.status.value.connectionState != ConnectionState.CONNECTED) {
             haptic.errorBuzz()
@@ -353,13 +438,15 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val hasMic = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) {
-            pendingStartWirelessMicAfterPermission = true
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            return
+        if (wantMic) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                pendingStartWirelessAudioAfterPermission = true
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                return
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -372,95 +459,182 @@ class MainActivity : ComponentActivity() {
         }
 
         // Stop ASR voice-to-text capture if running so AudioRecord doesn't conflict
-        if (isRecordingState.value) {
+        if (wantMic && isRecordingState.value) {
             cancelVoiceCapture()
         }
 
-        val cfg = configState.value
         val transport = cfg.micTransport
-        val targetDevice = cfg.preferredMicDevice.ifBlank { client.status.value.virtualMic.deviceName }
+        val displayDevice = when {
+            wantMic && wantSpeaker -> "双向耳麦"
+            wantSpeaker -> cfg.preferredSpeakerDevice.ifBlank { client.status.value.wirelessSpeaker.deviceName }
+            else -> cfg.preferredMicDevice.ifBlank { client.status.value.virtualMic.deviceName }
+        }
         MicRuntimeBridge.screenOffPolicy = cfg.micScreenOffPolicy
         MicRuntimeBridge.setAutoMutedByScreenOff(false)
 
-        // Start foreground microphone service before starting AudioRecord for Android 14+ compliance
-        MicStreamService.start(this, muted = false, deviceName = targetDevice)
-
-        wirelessMicStreamer.isMuted = false
-        val startedRate = wirelessMicStreamer.start(
-            profile = cfg.micAudioProfile,
-            onFrame = { pcm, sr, seq ->
-                if (transport == MicTransportMode.UDP) {
-                    client.sendUdpMicFrameDirect(pcm, sr, seq)
-                } else {
-                    client.sendMicWsChunk(pcm)
-                }
-            },
-            onLevel = { lvl ->
-                localMicLevelState.floatValue = lvl
-            },
-            onError = { err ->
-                runOnUiThread {
-                    stopWirelessMic()
-                    haptic.errorBuzz()
-                    Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
-                }
-            },
+        // Start foreground service with the exact required type(s) before opening mic/speaker
+        MicStreamService.start(
+            context = this,
+            muted = false,
+            deviceName = displayDevice,
+            enableMic = wantMic,
+            enableSpeaker = wantSpeaker,
         )
 
-        if (startedRate == null) {
+        isAudioMutedState.value = false
+        var micOk = false
+        var speakerOk = false
+
+        if (wantMic) {
+            wirelessMicStreamer.isMuted = false
+            val profile = if (role == WirelessAudioRole.DUPLEX) {
+                // Force hardware AEC/NS in duplex mode to prevent speaker-to-mic echo loop
+                MicAudioProfile.VOICE_CLEAN
+            } else {
+                cfg.micAudioProfile
+            }
+            val startedRate = wirelessMicStreamer.start(
+                profile = profile,
+                onFrame = { pcm, sr, seq ->
+                    if (transport == MicTransportMode.UDP) {
+                        client.sendUdpMicFrameDirect(pcm, sr, seq)
+                    } else {
+                        client.sendMicWsChunk(pcm)
+                    }
+                },
+                onLevel = { lvl -> localMicLevelState.floatValue = lvl },
+                onError = { err ->
+                    runOnUiThread {
+                        stopWirelessAudio()
+                        haptic.errorBuzz()
+                        Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+            if (startedRate != null) {
+                micOk = true
+                activeMicSampleRateState.intValue = startedRate
+                isMicStreamingState.value = true
+                client.sendMicStart(
+                    sampleRate = startedRate,
+                    transport = transport.wireValue,
+                    deviceName = cfg.preferredMicDevice,
+                    gain = cfg.micGain,
+                    muted = false,
+                    noiseGateEnabled = cfg.micNoiseGateEnabled,
+                    noiseGateDb = cfg.micNoiseGateDb,
+                    jitterBufferMs = cfg.micJitterBufferMs,
+                )
+            }
+        }
+
+        if (wantSpeaker) {
+            wirelessSpeakerPlayer.isMuted = false
+            val boundUdpPort = wirelessSpeakerPlayer.start(
+                config = cfg,
+                transport = transport,
+                duplexVoiceMode = (role == WirelessAudioRole.DUPLEX),
+                bufferMs = cfg.speakerBufferMs,
+                onLevel = { lvl -> localSpeakerLevelState.floatValue = lvl },
+                onError = { err ->
+                    runOnUiThread {
+                        haptic.errorBuzz()
+                        Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+            if (transport == MicTransportMode.WS || boundUdpPort > 0) {
+                speakerOk = true
+                isSpeakerStreamingState.value = true
+                client.sendSpeakerStart(
+                    transport = transport.wireValue,
+                    udpPort = boundUdpPort,
+                    channels = cfg.speakerChannels,
+                    deviceName = cfg.preferredSpeakerDevice,
+                    volume = cfg.speakerVolume,
+                    muted = false,
+                )
+            }
+        }
+
+        if (!micOk && !speakerOk) {
             MicStreamService.stop(this)
             return
         }
-
-        activeMicSampleRateState.intValue = startedRate
-        isMicStreamingState.value = true
-        isMicMutedState.value = false
-        client.sendMicStart(
-            sampleRate = startedRate,
-            transport = transport.wireValue,
-            deviceName = cfg.preferredMicDevice,
-            gain = cfg.micGain,
-            muted = false,
-            noiseGateEnabled = cfg.micNoiseGateEnabled,
-            noiseGateDb = cfg.micNoiseGateDb,
-            jitterBufferMs = cfg.micJitterBufferMs,
-        )
         haptic.recordStart()
     }
 
-    private fun stopWirelessMic() {
-        val wasStreaming = isMicStreamingState.value || wirelessMicStreamer.isStreaming
+    private fun stopWirelessAudio(silentFeedback: Boolean = false) {
+        val wasMic = isMicStreamingState.value || wirelessMicStreamer.isStreaming
+        val wasSpeaker = isSpeakerStreamingState.value || wirelessSpeakerPlayer.isPlaying
+
         isMicStreamingState.value = false
-        isMicMutedState.value = false
+        isSpeakerStreamingState.value = false
+        isAudioMutedState.value = false
         localMicLevelState.floatValue = 0f
+        localSpeakerLevelState.floatValue = 0f
         MicRuntimeBridge.setAutoMutedByScreenOff(false)
+
         wirelessMicStreamer.stop()
+        wirelessSpeakerPlayer.stop()
         MicStreamService.stop(this)
-        if (wasStreaming) {
+
+        if (wasMic) {
             client.sendMicStop()
+        }
+        if (wasSpeaker) {
+            client.sendSpeakerStop()
+        }
+        if ((wasMic || wasSpeaker) && !silentFeedback) {
             haptic.recordStop()
         }
     }
 
-    private fun toggleWirelessMicMute() {
-        if (!isMicStreamingState.value) return
+    private fun toggleWirelessAudioMute() {
+        if (!isMicStreamingState.value && !isSpeakerStreamingState.value) return
         MicRuntimeBridge.setAutoMutedByScreenOff(false)
-        setWirelessMicMuted(!isMicMutedState.value, updateServiceNotification = true)
+        setWirelessAudioMuted(!isAudioMutedState.value, updateServiceNotification = true)
     }
 
-    private fun setWirelessMicMuted(muted: Boolean, updateServiceNotification: Boolean) {
-        if (!isMicStreamingState.value) return
-        isMicMutedState.value = muted
-        wirelessMicStreamer.isMuted = muted
-        if (muted) {
-            localMicLevelState.floatValue = 0f
+    private fun setWirelessAudioMuted(muted: Boolean, updateServiceNotification: Boolean) {
+        val micOn = isMicStreamingState.value
+        val spkOn = isSpeakerStreamingState.value
+        if (!micOn && !spkOn) return
+
+        isAudioMutedState.value = muted
+        if (micOn) {
+            wirelessMicStreamer.isMuted = muted
+            if (muted) localMicLevelState.floatValue = 0f
+            client.sendMicConfig(muted = muted)
         }
-        client.sendMicConfig(muted = muted)
+        if (spkOn) {
+            wirelessSpeakerPlayer.isMuted = muted
+            if (muted) localSpeakerLevelState.floatValue = 0f
+            client.sendSpeakerConfig(muted = muted)
+        }
         if (updateServiceNotification) {
-            val dev = configState.value.preferredMicDevice.ifBlank { client.status.value.virtualMic.deviceName }
-            MicStreamService.update(this, muted = muted, deviceName = dev)
+            updateForegroundServiceNotification()
         }
         haptic.tick()
+    }
+
+    private fun updateForegroundServiceNotification() {
+        val micOn = isMicStreamingState.value
+        val spkOn = isSpeakerStreamingState.value
+        if (!micOn && !spkOn) return
+        val cfg = configState.value
+        val dev = when {
+            micOn && spkOn -> "双向耳麦"
+            spkOn -> cfg.preferredSpeakerDevice.ifBlank { client.status.value.wirelessSpeaker.deviceName }
+            else -> cfg.preferredMicDevice.ifBlank { client.status.value.virtualMic.deviceName }
+        }
+        MicStreamService.update(
+            context = this,
+            muted = isAudioMutedState.value,
+            deviceName = dev,
+            enableMic = micOn,
+            enableSpeaker = spkOn,
+        )
     }
 
     private fun updateMicAudioProfile(profile: MicAudioProfile) {
@@ -469,19 +643,19 @@ class MainActivity : ComponentActivity() {
         configStore.save(next)
         haptic.tick()
         if (isMicStreamingState.value) {
-            stopWirelessMic()
-            startWirelessMic()
+            stopWirelessAudio(silentFeedback = true)
+            startWirelessAudio()
         }
     }
 
-    private fun updateMicTransport(transport: MicTransportMode) {
+    private fun updateAudioTransport(transport: MicTransportMode) {
         val next = configState.value.copy(micTransport = transport)
         configState.value = next
         configStore.save(next)
         haptic.tick()
-        if (isMicStreamingState.value) {
-            stopWirelessMic()
-            startWirelessMic()
+        if (isMicStreamingState.value || isSpeakerStreamingState.value) {
+            stopWirelessAudio(silentFeedback = true)
+            startWirelessAudio()
         }
     }
 
@@ -567,7 +741,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Only stop push-to-talk ASR on pause; Wireless Mic stays alive via MicStreamService per ScreenOffPolicy
+        // Only stop push-to-talk ASR on pause; Wireless Audio stays alive via MicStreamService per ScreenOffPolicy
         if (isRecordingState.value) {
             stopVoiceCapture()
         }
@@ -580,7 +754,7 @@ class MainActivity : ComponentActivity() {
         MicRuntimeBridge.onScreenOffAutoMute = null
         MicRuntimeBridge.onScreenOffAutoStop = null
         audioRecorder.stop()
-        stopWirelessMic()
+        stopWirelessAudio(silentFeedback = true)
         client.disconnect()
     }
 }

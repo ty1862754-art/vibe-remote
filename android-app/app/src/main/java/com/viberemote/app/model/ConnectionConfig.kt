@@ -3,10 +3,16 @@ package com.viberemote.app.model
 import android.content.Context
 import android.net.Uri
 
+enum class WirelessAudioRole(val label: String, val shortLabel: String, val desc: String) {
+    MIC_ONLY("无线麦克风", "🎙 麦克风", "将手机/平板麦克风作为电脑输入（经 VB-Cable 虚拟声卡）"),
+    SPEAKER_ONLY("无线音响", "🔊 音响", "将手机/平板作为电脑无线音响实时播放（免装虚拟声卡）"),
+    DUPLEX("双向耳麦", "🎧 麦+音响", "同时开启无线麦克风与无线音响（建议佩戴耳机或调低外放防回声）"),
+}
+
 enum class MicScreenOffPolicy(val label: String, val shortLabel: String, val desc: String) {
-    KEEP_LIVE("息屏保持收音", "息屏保持", "锁屏或切换其他应用时继续作为电脑麦克风"),
-    AUTO_MUTE("息屏自动静音", "息屏静音", "息屏时自动静音保护隐私，亮屏自动恢复收音"),
-    AUTO_STOP("息屏自动停止", "息屏停止", "息屏时自动关闭无线麦克风以节省电量"),
+    KEEP_LIVE("息屏保持运行", "息屏保持", "锁屏或切换其他应用时继续保持麦克风/音响工作"),
+    AUTO_MUTE("息屏自动静音", "息屏静音", "息屏时自动静音，亮屏后自动恢复"),
+    AUTO_STOP("息屏自动停止", "息屏停止", "息屏时自动关闭无线音频以节省电量"),
 }
 
 enum class MicAudioProfile(val label: String, val desc: String) {
@@ -31,6 +37,7 @@ data class ConnectionConfig(
     val volumeKeyBlindMode: Boolean = true,
     val volumeUpAction: VolumeUpAction = VolumeUpAction.ENTER,
     val githubToken: String = "",
+    val audioRole: WirelessAudioRole = WirelessAudioRole.MIC_ONLY,
     val micGain: Float = 1.0f,
     val micNoiseGateEnabled: Boolean = false,
     val micNoiseGateDb: Float = -45f,
@@ -39,6 +46,10 @@ data class ConnectionConfig(
     val micTransport: MicTransportMode = MicTransportMode.UDP,
     val micScreenOffPolicy: MicScreenOffPolicy = MicScreenOffPolicy.KEEP_LIVE,
     val preferredMicDevice: String = "",
+    val speakerVolume: Float = 1.0f,
+    val speakerChannels: Int = 2,
+    val speakerBufferMs: Int = 35,
+    val preferredSpeakerDevice: String = "",
 ) {
     val isValid: Boolean
         get() = host.isNotBlank() && wsPort in 1..65535 && udpPort in 1..65535 && token.isNotBlank()
@@ -86,6 +97,9 @@ class ConfigStore(context: Context) {
         val actionName = prefs.getString("volume_up_action", VolumeUpAction.ENTER.name)
         val action = VolumeUpAction.entries.firstOrNull { it.name == actionName } ?: VolumeUpAction.ENTER
 
+        val roleName = prefs.getString("audio_role", WirelessAudioRole.MIC_ONLY.name)
+        val role = WirelessAudioRole.entries.firstOrNull { it.name == roleName } ?: WirelessAudioRole.MIC_ONLY
+
         val profileName = prefs.getString("mic_audio_profile", MicAudioProfile.VOICE_CLEAN.name)
         val profile = MicAudioProfile.entries.firstOrNull { it.name == profileName } ?: MicAudioProfile.VOICE_CLEAN
 
@@ -107,6 +121,7 @@ class ConfigStore(context: Context) {
             volumeKeyBlindMode = prefs.getBoolean("volume_blind", true),
             volumeUpAction = action,
             githubToken = prefs.getString("github_token", "").orEmpty(),
+            audioRole = role,
             micGain = prefs.getFloat("mic_gain", 1.0f),
             micNoiseGateEnabled = prefs.getBoolean("mic_noise_gate_enabled", false),
             micNoiseGateDb = prefs.getFloat("mic_noise_gate_db", -45f),
@@ -115,6 +130,10 @@ class ConfigStore(context: Context) {
             micTransport = transport,
             micScreenOffPolicy = policy,
             preferredMicDevice = prefs.getString("preferred_mic_device", "").orEmpty(),
+            speakerVolume = prefs.getFloat("speaker_volume", 1.0f),
+            speakerChannels = prefs.getInt("speaker_channels", 2),
+            speakerBufferMs = prefs.getInt("speaker_buffer_ms", 35),
+            preferredSpeakerDevice = prefs.getString("preferred_speaker_device", "").orEmpty(),
         )
     }
 
@@ -131,6 +150,7 @@ class ConfigStore(context: Context) {
             .putBoolean("volume_blind", config.volumeKeyBlindMode)
             .putString("volume_up_action", config.volumeUpAction.name)
             .putString("github_token", config.githubToken)
+            .putString("audio_role", config.audioRole.name)
             .putFloat("mic_gain", config.micGain)
             .putBoolean("mic_noise_gate_enabled", config.micNoiseGateEnabled)
             .putFloat("mic_noise_gate_db", config.micNoiseGateDb)
@@ -139,6 +159,10 @@ class ConfigStore(context: Context) {
             .putString("mic_transport", config.micTransport.name)
             .putString("mic_screen_off_policy", config.micScreenOffPolicy.name)
             .putString("preferred_mic_device", config.preferredMicDevice)
+            .putFloat("speaker_volume", config.speakerVolume)
+            .putInt("speaker_channels", config.speakerChannels)
+            .putInt("speaker_buffer_ms", config.speakerBufferMs)
+            .putString("preferred_speaker_device", config.preferredSpeakerDevice)
             .apply()
     }
 }

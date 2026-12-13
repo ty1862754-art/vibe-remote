@@ -71,3 +71,13 @@ gain = 1.0
 # 可选降噪门限（过滤环境底噪/风扇声）
 noise_gate_enabled = false
 noise_gate_db = -45.0
+
+[wireless_speaker]
+# 无线音响模式：通过 Windows WASAPI Loopback 实时采集电脑系统声音并串流到手机/平板播放
+enabled = true
+# 留空则自动采集当前 Windows 默认播放设备的声音，也可填写指定 [Loopback] 设备名
+device_name = ""
+# 电脑端发送音量倍率（0.0 ~ 2.0）
+volume = 1.0
+# 声道数：2 = 立体声（推荐平板/音乐），1 = 单声道（更省带宽）
+channels = 2

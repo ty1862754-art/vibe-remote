@@ -61,6 +61,7 @@ import com.viberemote.app.model.DiscoveredHost
 import com.viberemote.app.model.MicAudioProfile
 import com.viberemote.app.model.MicScreenOffPolicy
 import com.viberemote.app.model.MicTransportMode
+import com.viberemote.app.model.WirelessAudioRole
 import com.viberemote.app.network.ConnectionState
 import com.viberemote.app.network.ServerStatus
 
@@ -77,17 +78,25 @@ fun MainScreen(
     workMode: AppWorkMode,
     onWorkModeChange: (AppWorkMode) -> Unit,
     isMicStreaming: Boolean,
-    isMicMuted: Boolean,
+    isSpeakerStreaming: Boolean,
+    isAudioMuted: Boolean,
     localMicLevel: Float,
+    localSpeakerLevel: Float,
     activeMicSampleRate: Int,
-    onStartMic: () -> Unit,
-    onStopMic: () -> Unit,
-    onToggleMicMute: () -> Unit,
+    onSelectAudioRole: (WirelessAudioRole) -> Unit,
+    onStartAudio: () -> Unit,
+    onStopAudio: () -> Unit,
+    onToggleAudioMute: () -> Unit,
     onSelectMicDevice: (String) -> Unit,
     onRefreshMicDevices: () -> Unit,
+    onSelectSpeakerDevice: (String) -> Unit,
+    onRefreshSpeakerDevices: () -> Unit,
     onUpdateMicGain: (Float) -> Unit,
     onUpdateMicNoiseGate: (Boolean, Float) -> Unit,
     onUpdateMicJitterBufferMs: (Int) -> Unit,
+    onUpdateSpeakerVolume: (Float) -> Unit,
+    onUpdateSpeakerChannels: (Int) -> Unit,
+    onUpdateSpeakerBufferMs: (Int) -> Unit,
     onSelectMicAudioProfile: (MicAudioProfile) -> Unit,
     onSelectMicTransport: (MicTransportMode) -> Unit,
     onSelectMicScreenOffPolicy: (MicScreenOffPolicy) -> Unit,
@@ -139,18 +148,19 @@ fun MainScreen(
         )
 
         // Automatically adapt work mode when rotating between tablet landscape and portrait/split-screen
+        val isAnyAudioActive = isMicStreaming || isSpeakerStreaming
         LaunchedEffect(screenState.supportsDualPane) {
             val prev = lastSupportedDualPane
             lastSupportedDualPane = screenState.supportsDualPane
             if (screenState.supportsDualPane && (prev == null || prev == false)) {
                 onWorkModeChange(AppWorkMode.DUAL_PANE)
             } else if (!screenState.supportsDualPane && workMode == AppWorkMode.DUAL_PANE) {
-                onWorkModeChange(if (isMicStreaming) AppWorkMode.WIRELESS_MIC else AppWorkMode.TOUCHPAD)
+                onWorkModeChange(if (isAnyAudioActive) AppWorkMode.WIRELESS_MIC else AppWorkMode.TOUCHPAD)
             }
         }
 
         val effectiveMode = if (workMode == AppWorkMode.DUAL_PANE && !screenState.supportsDualPane) {
-            if (isMicStreaming) AppWorkMode.WIRELESS_MIC else AppWorkMode.TOUCHPAD
+            if (isAnyAudioActive) AppWorkMode.WIRELESS_MIC else AppWorkMode.TOUCHPAD
         } else {
             workMode
         }
@@ -194,9 +204,10 @@ fun MainScreen(
                     screenState = screenState,
                     effectiveMode = effectiveMode,
                     isMicStreaming = isMicStreaming,
-                    isMicMuted = isMicMuted,
+                    isSpeakerStreaming = isSpeakerStreaming,
+                    isAudioMuted = isAudioMuted,
                     onWorkModeChange = onWorkModeChange,
-                    onToggleMicMute = onToggleMicMute,
+                    onToggleAudioMute = onToggleAudioMute,
                     onOpenConfig = onOpenConfig,
                 )
 
@@ -242,7 +253,7 @@ fun MainScreen(
                                 onGestureZoneChange = { gestureZone = it },
                             )
 
-                            // Right pane: Wireless PC Mic Studio Console
+                            // Right pane: Wireless Audio Studio Console (Mic / Speaker / Duplex)
                             WirelessMicPanel(
                                 modifier = Modifier
                                     .weight(0.88f)
@@ -252,17 +263,25 @@ fun MainScreen(
                                 screenState = screenState,
                                 screenPower = screenPower,
                                 isMicStreaming = isMicStreaming,
-                                isMicMuted = isMicMuted,
+                                isSpeakerStreaming = isSpeakerStreaming,
+                                isAudioMuted = isAudioMuted,
                                 localMicLevel = localMicLevel,
+                                localSpeakerLevel = localSpeakerLevel,
                                 activeSampleRate = activeMicSampleRate,
-                                onStartMic = onStartMic,
-                                onStopMic = onStopMic,
-                                onToggleMute = onToggleMicMute,
-                                onSelectDevice = onSelectMicDevice,
-                                onRefreshDevices = onRefreshMicDevices,
+                                onSelectAudioRole = onSelectAudioRole,
+                                onStartAudio = onStartAudio,
+                                onStopAudio = onStopAudio,
+                                onToggleMute = onToggleAudioMute,
+                                onSelectMicDevice = onSelectMicDevice,
+                                onRefreshMicDevices = onRefreshMicDevices,
+                                onSelectSpeakerDevice = onSelectSpeakerDevice,
+                                onRefreshSpeakerDevices = onRefreshSpeakerDevices,
                                 onUpdateGain = onUpdateMicGain,
                                 onUpdateNoiseGate = onUpdateMicNoiseGate,
                                 onUpdateJitterBufferMs = onUpdateMicJitterBufferMs,
+                                onUpdateSpeakerVolume = onUpdateSpeakerVolume,
+                                onUpdateSpeakerChannels = onUpdateSpeakerChannels,
+                                onUpdateSpeakerBufferMs = onUpdateSpeakerBufferMs,
                                 onSelectAudioProfile = onSelectMicAudioProfile,
                                 onSelectTransport = onSelectMicTransport,
                                 onSelectScreenOffPolicy = onSelectMicScreenOffPolicy,
@@ -281,17 +300,25 @@ fun MainScreen(
                             screenState = screenState,
                             screenPower = screenPower,
                             isMicStreaming = isMicStreaming,
-                            isMicMuted = isMicMuted,
+                            isSpeakerStreaming = isSpeakerStreaming,
+                            isAudioMuted = isAudioMuted,
                             localMicLevel = localMicLevel,
+                            localSpeakerLevel = localSpeakerLevel,
                             activeSampleRate = activeMicSampleRate,
-                            onStartMic = onStartMic,
-                            onStopMic = onStopMic,
-                            onToggleMute = onToggleMicMute,
-                            onSelectDevice = onSelectMicDevice,
-                            onRefreshDevices = onRefreshMicDevices,
+                            onSelectAudioRole = onSelectAudioRole,
+                            onStartAudio = onStartAudio,
+                            onStopAudio = onStopAudio,
+                            onToggleMute = onToggleAudioMute,
+                            onSelectMicDevice = onSelectMicDevice,
+                            onRefreshMicDevices = onRefreshMicDevices,
+                            onSelectSpeakerDevice = onSelectSpeakerDevice,
+                            onRefreshSpeakerDevices = onRefreshSpeakerDevices,
                             onUpdateGain = onUpdateMicGain,
                             onUpdateNoiseGate = onUpdateMicNoiseGate,
                             onUpdateJitterBufferMs = onUpdateMicJitterBufferMs,
+                            onUpdateSpeakerVolume = onUpdateSpeakerVolume,
+                            onUpdateSpeakerChannels = onUpdateSpeakerChannels,
+                            onUpdateSpeakerBufferMs = onUpdateSpeakerBufferMs,
                             onSelectAudioProfile = onSelectMicAudioProfile,
                             onSelectTransport = onSelectMicTransport,
                             onSelectScreenOffPolicy = onSelectMicScreenOffPolicy,
@@ -364,7 +391,9 @@ fun MainScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         val stealthHint = when {
-                            isMicStreaming && isMicMuted -> "🔇 无线麦克风已静音（按音量-取消静音）\n双击屏幕任意位置退出黑屏"
+                            isAnyAudioActive && isAudioMuted -> "🔇 无线音频已静音\n双击屏幕任意位置退出黑屏"
+                            isMicStreaming && isSpeakerStreaming -> "🎧 双向耳麦黑屏运行中（按音量-切换静音）\n双击屏幕任意位置退出黑屏"
+                            isSpeakerStreaming -> "🔊 无线音响黑屏播放中（系统音量键调音量）\n双击屏幕任意位置退出黑屏"
                             isMicStreaming -> "● 无线麦克风黑屏收音中（按音量-一键静音）\n双击屏幕任意位置退出黑屏"
                             isRecording -> "● 正在盲操录音（松开音量-发送）"
                             else -> "黑屏盲操已开启 · 按住「音量-」说话\n双击屏幕任意位置退出"
@@ -373,8 +402,8 @@ fun MainScreen(
                             text = stealthHint,
                             color = when {
                                 isRecording -> AccentRed.copy(alpha = 0.85f)
-                                isMicStreaming && !isMicMuted -> AccentGreen.copy(alpha = 0.85f)
-                                isMicStreaming && isMicMuted -> AccentAmber.copy(alpha = 0.85f)
+                                isAnyAudioActive && !isAudioMuted -> AccentGreen.copy(alpha = 0.85f)
+                                isAnyAudioActive && isAudioMuted -> AccentAmber.copy(alpha = 0.85f)
                                 else -> Color(0xFF3A3A3A)
                             },
                             fontSize = 12.sp,
@@ -458,12 +487,14 @@ private fun TopStatusHeader(
     screenState: AdaptiveScreenState,
     effectiveMode: AppWorkMode,
     isMicStreaming: Boolean,
-    isMicMuted: Boolean,
+    isSpeakerStreaming: Boolean,
+    isAudioMuted: Boolean,
     onWorkModeChange: (AppWorkMode) -> Unit,
-    onToggleMicMute: () -> Unit,
+    onToggleAudioMute: () -> Unit,
     onOpenConfig: () -> Unit,
 ) {
     val isMini = screenState.layoutClass == ScreenLayoutClass.MINI_SPLIT
+    val isAnyAudioActive = isMicStreaming || isSpeakerStreaming
     val availableModes = if (screenState.supportsDualPane) {
         listOf(AppWorkMode.DUAL_PANE, AppWorkMode.WIRELESS_MIC, AppWorkMode.TOUCHPAD)
     } else {
@@ -502,12 +533,13 @@ private fun TopStatusHeader(
                 )
                 if (!isMini) {
                     Text(
-                        text = "${screenState.badgeLabel} · " + if (isMicStreaming) {
-                            if (isMicMuted) "无线麦已静音" else "无线麦 LIVE"
-                        } else if (config.volumeKeyBlindMode) {
-                            "音量-说话 · 音量+${config.volumeUpAction.label.substringBefore(" ")}"
-                        } else {
-                            "音量键盲操已关"
+                        text = "${screenState.badgeLabel} · " + when {
+                            isAnyAudioActive && isAudioMuted -> "无线音频已静音"
+                            isMicStreaming && isSpeakerStreaming -> "双向耳麦 LIVE"
+                            isSpeakerStreaming -> "无线音响 LIVE"
+                            isMicStreaming -> "无线麦 LIVE"
+                            config.volumeKeyBlindMode -> "音量-说话 · 音量+${config.volumeUpAction.label.substringBefore(" ")}"
+                            else -> "音量键盲操已关"
                         },
                         color = TextSecondary,
                         fontSize = 11.sp,
@@ -546,18 +578,29 @@ private fun TopStatusHeader(
                 }
             }
 
-            if (isMicStreaming) {
-                val pillColor = if (isMicMuted) AccentRed else AccentGreen
+            if (isAnyAudioActive) {
+                val pillColor = when {
+                    isAudioMuted -> AccentRed
+                    isMicStreaming && isSpeakerStreaming -> Color(0xFF8B5CF6)
+                    isSpeakerStreaming -> AccentBlue
+                    else -> AccentGreen
+                }
+                val pillText = when {
+                    isAudioMuted -> "🔇 静音"
+                    isMicStreaming && isSpeakerStreaming -> "🎧 耳麦"
+                    isSpeakerStreaming -> "🔊 音响"
+                    else -> "🎙 LIVE"
+                }
                 Surface(
                     color = pillColor.copy(alpha = 0.2f),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
                         .padding(end = 4.dp)
                         .border(1.dp, pillColor.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
-                        .clickable { onToggleMicMute() },
+                        .clickable { onToggleAudioMute() },
                 ) {
                     Text(
-                        text = if (isMicMuted) "🔇 静音" else "🎙 LIVE",
+                        text = pillText,
                         color = pillColor,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
@@ -584,8 +627,13 @@ private fun TopStatusHeader(
             ) {
                 availableModes.forEach { mode ->
                     val selected = effectiveMode == mode
-                    val label = if (mode == AppWorkMode.WIRELESS_MIC && isMicStreaming) {
-                        if (isMicMuted) "无线麦克风 (静音)" else "无线麦克风 ● LIVE"
+                    val label = if (mode == AppWorkMode.WIRELESS_MIC && isAnyAudioActive) {
+                        when {
+                            isAudioMuted -> "麦 / 音响 (静音)"
+                            isMicStreaming && isSpeakerStreaming -> "🎧 麦+音响 ● LIVE"
+                            isSpeakerStreaming -> "🔊 音响 ● LIVE"
+                            else -> "🎙 麦克风 ● LIVE"
+                        }
                     } else {
                         mode.label
                     }

@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__
 from .asr_engine import SenseVoiceAsrEngine
+from .audio_stream import SystemAudioStreamer
 from .config import AppConfig, get_lan_ip, load_config
 from .overlay import StatusOverlay
 from .state_hub import ServerStateHub
@@ -96,6 +97,7 @@ def create_app(
     gui_mode: bool = False,
     tls_bundle: TlsBundle | None = None,
     virtual_mic: VirtualMicEngine | None = None,
+    speaker_streamer: SystemAudioStreamer | None = None,
 ) -> FastAPI:
     app_cfg = cfg or load_config()
     controller = WindowsInputController(
@@ -105,6 +107,7 @@ def create_app(
     )
     asr_engine = SenseVoiceAsrEngine(app_cfg.asr, app_cfg.llm_polish)
     vmic = virtual_mic or VirtualMicEngine(app_cfg.virtual_mic)
+    speaker = speaker_streamer or SystemAudioStreamer(app_cfg.wireless_speaker)
     standalone_overlay = StatusOverlay(enabled=app_cfg.server.enable_overlay and not gui_mode)
     active_clients = {"count": 0}
 
@@ -130,7 +133,9 @@ def create_app(
         standalone_overlay.start()
         udp_transport = None
         if start_udp:
-            udp_transport = await start_udp_server(app_cfg, controller, virtual_mic=vmic)
+            udp_transport = await start_udp_server(
+                app_cfg, controller, virtual_mic=vmic, speaker_streamer=speaker
+            )
 
         async def load_asr_async() -> None:
             if state_hub is not None:
@@ -209,6 +214,7 @@ def create_app(
         yield
 
         vmic.stop()
+        speaker.stop()
         tray.stop()
         if udp_transport is not None:
             udp_transport.close()
@@ -219,6 +225,7 @@ def create_app(
     app.state.controller = controller
     app.state.asr_engine = asr_engine
     app.state.virtual_mic = vmic
+    app.state.speaker_streamer = speaker
     app.state.overlay = standalone_overlay
 
     @app.get("/health")
@@ -231,6 +238,22 @@ def create_app(
                 "asr_error": asr_engine.load_error,
                 "llm_polish_available": app_cfg.llm_polish.is_available,
                 "virtual_mic": vmic.get_status(include_devices=False),
+                "wireless_speaker": speaker.get_status(include_devices=False),
+            }
+        )
+
+    @app.get("/speaker/status")
+    async def speaker_status_endpoint() -> JSONResponse:
+        return JSONResponse(speaker.get_status(include_devices=True))
+
+    @app.get("/speaker/devices")
+    async def speaker_devices_endpoint() -> JSONResponse:
+        devices = speaker.refresh_devices()
+        return JSONResponse(
+            {
+                "loopback_available": speaker.loopback_available,
+                "devices": [d.to_dict() for d in devices],
+                "status": speaker.get_status(include_devices=False),
             }
         )
 
@@ -375,10 +398,12 @@ a {{ color:#60a5fa; }}
                 "llm_polish_enabled": app_cfg.llm_polish.is_available,
                 "udp_port": app_cfg.server.udp_port,
                 "virtual_mic": vmic.get_status(include_devices=True),
+                "wireless_speaker": speaker.get_status(include_devices=True),
             }
         )
 
         client_id = id(ws)
+        loop = asyncio.get_running_loop()
         audio_buf = bytearray()
         audio_active = False
         audio_sample_rate = 16000
@@ -390,6 +415,82 @@ a {{ color:#60a5fa; }}
         mic_ws_active = False
         mic_sample_rate = 48000
         mic_telemetry_task: asyncio.Task | None = None
+
+        speaker_telemetry_task: asyncio.Task | None = None
+        speaker_ws_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=24)
+        speaker_ws_sender_task: asyncio.Task | None = None
+
+        async def cancel_speaker_tasks() -> None:
+            nonlocal speaker_telemetry_task, speaker_ws_sender_task
+            for task in (speaker_telemetry_task, speaker_ws_sender_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            speaker_telemetry_task = None
+            speaker_ws_sender_task = None
+            while not speaker_ws_queue.empty():
+                try:
+                    speaker_ws_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+        async def push_speaker_status(include_devices: bool = False) -> None:
+            st = speaker.get_status(include_devices=include_devices)
+            if state_hub is not None:
+                state_hub.set_speaker(st)
+            await ws.send_json({"type": "speaker_status", **st})
+
+        def enqueue_speaker_ws_packet(pkt: bytes) -> None:
+            def _put() -> None:
+                if speaker_ws_queue.full():
+                    try:
+                        speaker_ws_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    speaker_ws_queue.put_nowait(pkt)
+                except asyncio.QueueFull:
+                    pass
+
+            try:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
+                pass
+
+        async def run_speaker_ws_sender() -> None:
+            try:
+                while speaker.is_active:
+                    pkt = await speaker_ws_queue.get()
+                    await ws.send_bytes(pkt)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("speaker WS sender ended: %s", exc)
+
+        async def run_speaker_telemetry_loop() -> None:
+            try:
+                while speaker.is_active:
+                    await asyncio.sleep(0.14)
+                    if not speaker.is_active:
+                        break
+                    st = speaker.get_status(include_devices=False)
+                    if state_hub is not None:
+                        state_hub.set_speaker(st)
+                    await ws.send_json(
+                        {
+                            "type": "speaker_telemetry",
+                            "level": st["level"],
+                            "packets_sent": st["packets_sent"],
+                            "muted": st["muted"],
+                        }
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("speaker telemetry loop ended: %s", exc)
 
         async def cancel_mic_telemetry() -> None:
             nonlocal mic_telemetry_task
@@ -603,6 +704,67 @@ a {{ color:#60a5fa; }}
                 elif msg_type == "mic_devices":
                     await asyncio.to_thread(vmic.refresh_devices)
                     await push_mic_status(include_devices=True)
+                elif msg_type == "speaker_start":
+                    await cancel_speaker_tasks()
+                    spk_transport = str(data.get("transport", "udp")).strip().lower()
+                    if spk_transport not in ("udp", "ws"):
+                        spk_transport = "udp"
+                    if "volume" in data:
+                        speaker.set_volume(float(data["volume"]))
+                    if "muted" in data:
+                        speaker.set_muted(bool(data["muted"]))
+                    spk_channels = int(data.get("channels", app_cfg.wireless_speaker.channels))
+                    spk_dev = str(data.get("device_name", "")).strip() or None
+                    spk_udp_port = int(data.get("udp_port", 0) or 0)
+                    udp_target = (
+                        (client_host, spk_udp_port)
+                        if (spk_transport == "udp" and client_host != "unknown" and 1 <= spk_udp_port <= 65535)
+                        else None
+                    )
+                    ok = await asyncio.to_thread(
+                        speaker.start,
+                        device_name=spk_dev,
+                        transport=spk_transport,
+                        channels=spk_channels,
+                        owner_client_id=client_id,
+                        owner_ip=client_host if client_host != "unknown" else None,
+                        udp_target=udp_target,
+                        ws_sender=enqueue_speaker_ws_packet if spk_transport == "ws" else None,
+                    )
+                    st = speaker.get_status(include_devices=True)
+                    if ok:
+                        dev_label = st.get("device_name") or "系统默认音频"
+                        show_overlay("done", f"🔊 无线音响已开启 <- {dev_label}", auto_hide_ms=2200)
+                        if state_hub is not None:
+                            state_hub.push_log(f"🔊 无线音响已开启 ({spk_transport.upper()} <- {dev_label})")
+                        if spk_transport == "ws":
+                            speaker_ws_sender_task = asyncio.create_task(run_speaker_ws_sender())
+                        speaker_telemetry_task = asyncio.create_task(run_speaker_telemetry_loop())
+                    else:
+                        err = st.get("error") or "启动无线音响失败"
+                        show_overlay("error", f"⚠ {err}", auto_hide_ms=3000)
+                        if state_hub is not None:
+                            state_hub.push_log(f"⚠ 无线音响启动失败: {err}")
+                    await push_speaker_status(include_devices=True)
+                elif msg_type == "speaker_stop":
+                    await cancel_speaker_tasks()
+                    speaker.stop(only_if_owner=client_id)
+                    if state_hub is not None:
+                        state_hub.push_log("🔊 无线音响已关闭")
+                    await push_speaker_status(include_devices=False)
+                elif msg_type == "speaker_config":
+                    if "muted" in data:
+                        speaker.set_muted(bool(data["muted"]))
+                    if "volume" in data:
+                        speaker.set_volume(float(data["volume"]))
+                    if "channels" in data:
+                        speaker.set_channels(int(data["channels"]))
+                    if "device_name" in data:
+                        await asyncio.to_thread(speaker.select_device, str(data["device_name"]))
+                    await push_speaker_status(include_devices="device_name" in data)
+                elif msg_type == "speaker_devices":
+                    await asyncio.to_thread(speaker.refresh_devices)
+                    await push_speaker_status(include_devices=True)
                 elif msg_type == "audio_start":
                     await cancel_partial_task()
                     audio_session_id += 1
@@ -718,9 +880,12 @@ a {{ color:#60a5fa; }}
             mic_ws_active = False
             await cancel_partial_task()
             await cancel_mic_telemetry()
+            await cancel_speaker_tasks()
             vmic.stop(only_if_owner=client_id)
+            speaker.stop(only_if_owner=client_id)
             if state_hub is not None:
                 state_hub.set_mic(vmic.get_status(include_devices=False))
+                state_hub.set_speaker(speaker.get_status(include_devices=False))
             hide_overlay()
             active_clients["count"] = max(0, active_clients["count"] - 1)
             logger.info("手机客户端已断开: %s", client_host)
@@ -824,9 +989,11 @@ def cli() -> None:
 
     hub = ServerStateHub()
     vmic = VirtualMicEngine(cfg.virtual_mic)
+    speaker = SystemAudioStreamer(cfg.wireless_speaker)
 
     def request_gui_shutdown() -> None:
         vmic.stop()
+        speaker.stop()
         for s in (*server_ref, *https_server_ref):
             s.should_exit = True
         hub.request_quit()
@@ -839,6 +1006,7 @@ def cli() -> None:
         gui_mode=True,
         tls_bundle=tls_bundle,
         virtual_mic=vmic,
+        speaker_streamer=speaker,
     )
     uv_config = uvicorn.Config(
         app, host=cfg.server.host, port=cfg.server.ws_port, log_level="warning", log_config=None
@@ -859,6 +1027,7 @@ def cli() -> None:
         cfg=cfg,
         hub=hub,
         virtual_mic=vmic,
+        speaker_streamer=speaker,
         lan_ip=lan_ip,
         pair_uri=pair_uri,
         pair_url=pair_url,

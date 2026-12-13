@@ -99,6 +99,14 @@ class VirtualMicConfig:
 
 
 @dataclass
+class WirelessSpeakerConfig:
+    enabled: bool = True
+    device_name: str = ""
+    volume: float = 1.0
+    channels: int = 2
+
+
+@dataclass
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     input: InputConfig = field(default_factory=InputConfig)
@@ -106,6 +114,7 @@ class AppConfig:
     llm_polish: LlmPolishConfig = field(default_factory=LlmPolishConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
     virtual_mic: VirtualMicConfig = field(default_factory=VirtualMicConfig)
+    wireless_speaker: WirelessSpeakerConfig = field(default_factory=WirelessSpeakerConfig)
 
 
 def _load_or_create_persistent_token() -> str:
@@ -135,6 +144,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     llm_raw = raw.get("llm_polish", {})
     upd_raw = raw.get("update", {})
     vmic_raw = raw.get("virtual_mic", {})
+    spk_raw = raw.get("wireless_speaker", {})
 
     hotwords = dict(DEFAULT_HOTWORDS)
     if isinstance(asr_raw.get("hotwords"), dict):
@@ -207,6 +217,12 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             noise_gate_enabled=bool(vmic_raw.get("noise_gate_enabled", False)),
             noise_gate_db=float(vmic_raw.get("noise_gate_db", -45.0)),
         ),
+        wireless_speaker=WirelessSpeakerConfig(
+            enabled=bool(spk_raw.get("enabled", True)),
+            device_name=str(spk_raw.get("device_name", "")).strip(),
+            volume=float(spk_raw.get("volume", 1.0)),
+            channels=int(spk_raw.get("channels", 2)),
+        ),
     )
     return cfg
 
@@ -272,6 +288,12 @@ def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
         f"gain = {cfg.virtual_mic.gain}",
         f"noise_gate_enabled = {'true' if cfg.virtual_mic.noise_gate_enabled else 'false'}",
         f"noise_gate_db = {cfg.virtual_mic.noise_gate_db}",
+        "",
+        "[wireless_speaker]",
+        f"enabled = {'true' if cfg.wireless_speaker.enabled else 'false'}",
+        f"device_name = {_toml_str(cfg.wireless_speaker.device_name)}",
+        f"volume = {cfg.wireless_speaker.volume}",
+        f"channels = {cfg.wireless_speaker.channels}",
         "",
     ])
     path.write_text("\n".join(lines), encoding="utf-8")

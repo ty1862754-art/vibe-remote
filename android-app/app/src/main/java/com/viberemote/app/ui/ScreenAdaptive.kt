@@ -14,7 +14,7 @@ enum class ScreenLayoutClass {
 
 enum class AppWorkMode(val label: String) {
     TOUCHPAD("触控&转字"),
-    WIRELESS_MIC("无线麦克风"),
+    WIRELESS_MIC("麦 / 音响"),
     DUAL_PANE("双栏同屏"),
 }
 

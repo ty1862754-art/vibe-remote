@@ -17,6 +17,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,6 +65,29 @@ data class VirtualMicStatus(
     val devices: List<VirtualMicDevice> = emptyList(),
 )
 
+data class WirelessSpeakerDevice(
+    val id: Int,
+    val name: String,
+    val defaultSampleRate: Int,
+    val maxInputChannels: Int,
+    val isDefault: Boolean,
+)
+
+data class WirelessSpeakerStatus(
+    val active: Boolean = false,
+    val muted: Boolean = false,
+    val transport: String = "udp",
+    val loopbackAvailable: Boolean = false,
+    val deviceName: String = "",
+    val sampleRate: Int = 48000,
+    val channels: Int = 2,
+    val volume: Float = 1.0f,
+    val remoteLevel: Float = 0f,
+    val packetsSent: Int = 0,
+    val error: String? = null,
+    val devices: List<WirelessSpeakerDevice> = emptyList(),
+)
+
 data class ServerStatus(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
     val asrReady: Boolean = false,
@@ -76,6 +100,7 @@ data class ServerStatus(
     val lastLatencyMs: Int = 0,
     val history: List<String> = emptyList(),
     val virtualMic: VirtualMicStatus = VirtualMicStatus(),
+    val wirelessSpeaker: WirelessSpeakerStatus = WirelessSpeakerStatus(),
 )
 
 class RemoteClient(
@@ -84,6 +109,7 @@ class RemoteClient(
     private val onEditTranscript: (String) -> Unit,
     private val onVoiceIdle: () -> Unit,
     private val onServerError: (String) -> Unit,
+    private val onSpeakerBinaryPacket: (ByteArray) -> Unit = {},
 ) {
     private val okHttp = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -178,6 +204,10 @@ class RemoteClient(
                 handleServerJson(text)
             }
 
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                onSpeakerBinaryPacket(bytes.toByteArray())
+            }
+
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
             }
@@ -243,12 +273,39 @@ class RemoteClient(
                 } else {
                     _status.value.virtualMic
                 }
+                val spkObj = obj.optJSONObject("wireless_speaker")
+                val spkStatus = if (spkObj != null) {
+                    parseWirelessSpeakerStatus(spkObj, _status.value.wirelessSpeaker)
+                } else {
+                    _status.value.wirelessSpeaker
+                }
                 _status.value = _status.value.copy(
                     asrReady = asrReady,
                     asrError = asrErr,
                     llmPolishAvailable = llmEnabled,
                     virtualMic = vmicStatus,
+                    wirelessSpeaker = spkStatus,
                     statusMessage = if (asrReady) "已连接 · SenseVoice 就绪" else "已连接 · 模型加载中...",
+                )
+            }
+
+            "speaker_status" -> {
+                val updatedSpk = parseWirelessSpeakerStatus(obj, _status.value.wirelessSpeaker)
+                _status.value = _status.value.copy(wirelessSpeaker = updatedSpk)
+                val spkErr = updatedSpk.error
+                if (!spkErr.isNullOrBlank()) {
+                    onServerError(spkErr)
+                }
+            }
+
+            "speaker_telemetry" -> {
+                val prev = _status.value.wirelessSpeaker
+                _status.value = _status.value.copy(
+                    wirelessSpeaker = prev.copy(
+                        remoteLevel = obj.optDouble("level", prev.remoteLevel.toDouble()).toFloat(),
+                        packetsSent = obj.optInt("packets_sent", prev.packetsSent),
+                        muted = obj.optBoolean("muted", prev.muted),
+                    )
                 )
             }
 
@@ -386,6 +443,92 @@ class RemoteClient(
             error = err,
             devices = devices,
         )
+    }
+
+    private fun parseWirelessSpeakerStatus(
+        obj: JSONObject,
+        fallback: WirelessSpeakerStatus,
+    ): WirelessSpeakerStatus {
+        val devArray = obj.optJSONArray("devices")
+        val devices = if (devArray != null) {
+            buildList {
+                for (i in 0 until devArray.length()) {
+                    val d = devArray.optJSONObject(i) ?: continue
+                    add(
+                        WirelessSpeakerDevice(
+                            id = d.optInt("id", i),
+                            name = d.optString("name", ""),
+                            defaultSampleRate = d.optInt("default_samplerate", 48000),
+                            maxInputChannels = d.optInt("max_input_channels", 2),
+                            isDefault = d.optBoolean("is_default", false),
+                        )
+                    )
+                }
+            }
+        } else {
+            fallback.devices
+        }
+        val errRaw = obj.optString("error", "")
+        val err = errRaw.takeIf { it.isNotBlank() && it != "null" }
+        return WirelessSpeakerStatus(
+            active = obj.optBoolean("active", fallback.active),
+            muted = obj.optBoolean("muted", fallback.muted),
+            transport = obj.optString("transport", fallback.transport),
+            loopbackAvailable = obj.optBoolean("loopback_available", fallback.loopbackAvailable),
+            deviceName = obj.optString("device_name", fallback.deviceName),
+            sampleRate = obj.optInt("sample_rate", fallback.sampleRate),
+            channels = obj.optInt("channels", fallback.channels),
+            volume = obj.optDouble("volume", fallback.volume.toDouble()).toFloat(),
+            remoteLevel = obj.optDouble("level", fallback.remoteLevel.toDouble()).toFloat(),
+            packetsSent = obj.optInt("packets_sent", fallback.packetsSent),
+            error = err,
+            devices = devices,
+        )
+    }
+
+    fun sendSpeakerStart(
+        transport: String,
+        udpPort: Int = 0,
+        channels: Int = 2,
+        deviceName: String = "",
+        volume: Float = 1.0f,
+        muted: Boolean = false,
+    ) {
+        val obj = JSONObject()
+            .put("type", "speaker_start")
+            .put("transport", transport)
+            .put("channels", channels)
+            .put("volume", volume.toDouble())
+            .put("muted", muted)
+        if (udpPort in 1..65535) {
+            obj.put("udp_port", udpPort)
+        }
+        if (deviceName.isNotBlank()) {
+            obj.put("device_name", deviceName)
+        }
+        sendJson(obj)
+    }
+
+    fun sendSpeakerStop() {
+        sendJson(JSONObject().put("type", "speaker_stop"))
+    }
+
+    fun sendSpeakerConfig(
+        muted: Boolean? = null,
+        volume: Float? = null,
+        channels: Int? = null,
+        deviceName: String? = null,
+    ) {
+        val obj = JSONObject().put("type", "speaker_config")
+        if (muted != null) obj.put("muted", muted)
+        if (volume != null) obj.put("volume", volume.toDouble())
+        if (channels != null) obj.put("channels", channels)
+        if (deviceName != null) obj.put("device_name", deviceName)
+        sendJson(obj)
+    }
+
+    fun requestSpeakerDevices() {
+        sendJson(JSONObject().put("type", "speaker_devices"))
     }
 
     fun sendMicStart(

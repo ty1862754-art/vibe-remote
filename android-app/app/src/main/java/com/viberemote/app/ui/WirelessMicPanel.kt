@@ -49,6 +49,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -62,6 +63,7 @@ import com.viberemote.app.model.ConnectionConfig
 import com.viberemote.app.model.MicAudioProfile
 import com.viberemote.app.model.MicScreenOffPolicy
 import com.viberemote.app.model.MicTransportMode
+import com.viberemote.app.model.WirelessAudioRole
 import com.viberemote.app.network.ConnectionState
 import com.viberemote.app.network.ServerStatus
 import java.util.Locale
@@ -74,30 +76,49 @@ fun WirelessMicPanel(
     screenState: AdaptiveScreenState,
     screenPower: ScreenPowerState,
     isMicStreaming: Boolean,
-    isMicMuted: Boolean,
+    isSpeakerStreaming: Boolean,
+    isAudioMuted: Boolean,
     localMicLevel: Float,
+    localSpeakerLevel: Float,
     activeSampleRate: Int,
-    onStartMic: () -> Unit,
-    onStopMic: () -> Unit,
+    onSelectAudioRole: (WirelessAudioRole) -> Unit,
+    onStartAudio: () -> Unit,
+    onStopAudio: () -> Unit,
     onToggleMute: () -> Unit,
-    onSelectDevice: (String) -> Unit,
-    onRefreshDevices: () -> Unit,
+    onSelectMicDevice: (String) -> Unit,
+    onRefreshMicDevices: () -> Unit,
+    onSelectSpeakerDevice: (String) -> Unit,
+    onRefreshSpeakerDevices: () -> Unit,
     onUpdateGain: (Float) -> Unit,
     onUpdateNoiseGate: (Boolean, Float) -> Unit,
     onUpdateJitterBufferMs: (Int) -> Unit,
+    onUpdateSpeakerVolume: (Float) -> Unit,
+    onUpdateSpeakerChannels: (Int) -> Unit,
+    onUpdateSpeakerBufferMs: (Int) -> Unit,
     onSelectAudioProfile: (MicAudioProfile) -> Unit,
     onSelectTransport: (MicTransportMode) -> Unit,
     onSelectScreenOffPolicy: (MicScreenOffPolicy) -> Unit,
     onOpenConnectDialog: () -> Unit,
 ) {
-    var showDevicePicker by remember { mutableStateOf(false) }
+    var showMicDevicePicker by remember { mutableStateOf(false) }
+    var showSpeakerDevicePicker by remember { mutableStateOf(false) }
     var showAdvanced by remember(screenState.isTablet, screenState.layoutClass) {
-        mutableStateOf(screenState.layoutClass == ScreenLayoutClass.TABLET_PORTRAIT || screenState.layoutClass == ScreenLayoutClass.TABLET_LANDSCAPE)
+        mutableStateOf(
+            screenState.layoutClass == ScreenLayoutClass.TABLET_PORTRAIT ||
+                screenState.layoutClass == ScreenLayoutClass.TABLET_LANDSCAPE
+        )
     }
 
     val vmic = status.virtualMic
+    val spk = status.wirelessSpeaker
     val connected = status.connectionState == ConnectionState.CONNECTED
-    val displayLevel = if (isMicStreaming && !isMicMuted) maxOf(localMicLevel, vmic.remoteLevel) else 0f
+    val isAnyActive = isMicStreaming || isSpeakerStreaming
+    val role = config.audioRole
+    val wantsMic = role == WirelessAudioRole.MIC_ONLY || role == WirelessAudioRole.DUPLEX
+    val wantsSpeaker = role == WirelessAudioRole.SPEAKER_ONLY || role == WirelessAudioRole.DUPLEX
+
+    val displayMicLevel = if (isMicStreaming && !isAudioMuted) maxOf(localMicLevel, vmic.remoteLevel) else 0f
+    val displaySpkLevel = if (isSpeakerStreaming && !isAudioMuted) maxOf(localSpeakerLevel, spk.remoteLevel) else 0f
     val isMini = screenState.layoutClass == ScreenLayoutClass.MINI_SPLIT
     val isCompactLandscape = screenState.layoutClass == ScreenLayoutClass.COMPACT_LANDSCAPE
 
@@ -106,46 +127,75 @@ fun WirelessMicPanel(
             modifier = modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            MicHeroCard(
+            Column(
                 modifier = Modifier.weight(0.95f),
-                connected = connected,
-                isMicStreaming = isMicStreaming,
-                isMicMuted = isMicMuted,
-                displayLevel = displayLevel,
-                activeSampleRate = activeSampleRate,
-                config = config,
-                status = status,
-                compact = true,
-                onStartMic = onStartMic,
-                onStopMic = onStopMic,
-                onToggleMute = onToggleMute,
-                onOpenConnectDialog = onOpenConnectDialog,
-            )
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                AudioRoleSwitcher(
+                    role = role,
+                    compact = true,
+                    onSelectRole = onSelectAudioRole,
+                )
+                AudioHeroCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    role = role,
+                    connected = connected,
+                    isAnyActive = isAnyActive,
+                    isMicStreaming = isMicStreaming,
+                    isSpeakerStreaming = isSpeakerStreaming,
+                    isAudioMuted = isAudioMuted,
+                    micLevel = displayMicLevel,
+                    speakerLevel = displaySpkLevel,
+                    activeSampleRate = activeSampleRate,
+                    config = config,
+                    status = status,
+                    compact = true,
+                    onStartAudio = onStartAudio,
+                    onStopAudio = onStopAudio,
+                    onToggleMute = onToggleMute,
+                    onOpenConnectDialog = onOpenConnectDialog,
+                )
+            }
             Column(
                 modifier = Modifier
                     .weight(1.05f)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PcDeviceRouteCard(
-                    status = status,
-                    connected = connected,
-                    onOpenPicker = { showDevicePicker = true },
-                    onRefresh = onRefreshDevices,
-                )
+                if (wantsMic) {
+                    PcMicRouteCard(
+                        status = status,
+                        connected = connected,
+                        onOpenPicker = { showMicDevicePicker = true },
+                        onRefresh = onRefreshMicDevices,
+                    )
+                }
+                if (wantsSpeaker) {
+                    PcSpeakerRouteCard(
+                        status = status,
+                        connected = connected,
+                        onOpenPicker = { showSpeakerDevicePicker = true },
+                        onRefresh = onRefreshSpeakerDevices,
+                    )
+                }
                 ScreenStatePolicyCard(
                     config = config,
                     screenState = screenState,
                     screenPower = screenPower,
                     onSelectPolicy = onSelectScreenOffPolicy,
                 )
-                MicAudioTuningCard(
+                AudioTuningCard(
                     config = config,
+                    wantsMic = wantsMic,
+                    wantsSpeaker = wantsSpeaker,
                     expanded = true,
                     onToggleExpanded = null,
                     onUpdateGain = onUpdateGain,
                     onUpdateNoiseGate = onUpdateNoiseGate,
                     onUpdateJitterBufferMs = onUpdateJitterBufferMs,
+                    onUpdateSpeakerVolume = onUpdateSpeakerVolume,
+                    onUpdateSpeakerChannels = onUpdateSpeakerChannels,
+                    onUpdateSpeakerBufferMs = onUpdateSpeakerBufferMs,
                     onSelectAudioProfile = onSelectAudioProfile,
                     onSelectTransport = onSelectTransport,
                 )
@@ -158,32 +208,53 @@ fun WirelessMicPanel(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(if (isMini) 6.dp else 10.dp),
         ) {
-            // 1. Main Mic Studio Hero Card
-            MicHeroCard(
+            // 0. 3-way Role Switcher: Mic / Speaker / Duplex
+            AudioRoleSwitcher(
+                role = role,
+                compact = isMini,
+                onSelectRole = onSelectAudioRole,
+            )
+
+            // 1. Main Audio Studio Hero Card
+            AudioHeroCard(
                 modifier = Modifier.fillMaxWidth(),
+                role = role,
                 connected = connected,
+                isAnyActive = isAnyActive,
                 isMicStreaming = isMicStreaming,
-                isMicMuted = isMicMuted,
-                displayLevel = displayLevel,
+                isSpeakerStreaming = isSpeakerStreaming,
+                isAudioMuted = isAudioMuted,
+                micLevel = displayMicLevel,
+                speakerLevel = displaySpkLevel,
                 activeSampleRate = activeSampleRate,
                 config = config,
                 status = status,
                 compact = isMini,
-                onStartMic = onStartMic,
-                onStopMic = onStopMic,
+                onStartAudio = onStartAudio,
+                onStopAudio = onStopAudio,
                 onToggleMute = onToggleMute,
                 onOpenConnectDialog = onOpenConnectDialog,
             )
 
-            // 2. PC VB-Cable Route Card
-            PcDeviceRouteCard(
-                status = status,
-                connected = connected,
-                onOpenPicker = { showDevicePicker = true },
-                onRefresh = onRefreshDevices,
-            )
+            // 2. PC Device Routing Cards
+            if (wantsMic) {
+                PcMicRouteCard(
+                    status = status,
+                    connected = connected,
+                    onOpenPicker = { showMicDevicePicker = true },
+                    onRefresh = onRefreshMicDevices,
+                )
+            }
+            if (wantsSpeaker) {
+                PcSpeakerRouteCard(
+                    status = status,
+                    connected = connected,
+                    onOpenPicker = { showSpeakerDevicePicker = true },
+                    onRefresh = onRefreshSpeakerDevices,
+                )
+            }
 
-            // 3. Screen-State Auto Policy Card (Screen-Off / Tablet / Split-Screen awareness)
+            // 3. Screen-State Auto Policy Card
             ScreenStatePolicyCard(
                 config = config,
                 screenState = screenState,
@@ -191,15 +262,20 @@ fun WirelessMicPanel(
                 onSelectPolicy = onSelectScreenOffPolicy,
             )
 
-            // 4. Audio Tuning Card (Gain, Noise Gate, Jitter Buffer, Profile, Transport)
+            // 4. Audio Tuning Card
             if (!isMini) {
-                MicAudioTuningCard(
+                AudioTuningCard(
                     config = config,
+                    wantsMic = wantsMic,
+                    wantsSpeaker = wantsSpeaker,
                     expanded = showAdvanced,
                     onToggleExpanded = { showAdvanced = !showAdvanced },
                     onUpdateGain = onUpdateGain,
                     onUpdateNoiseGate = onUpdateNoiseGate,
                     onUpdateJitterBufferMs = onUpdateJitterBufferMs,
+                    onUpdateSpeakerVolume = onUpdateSpeakerVolume,
+                    onUpdateSpeakerChannels = onUpdateSpeakerChannels,
+                    onUpdateSpeakerBufferMs = onUpdateSpeakerBufferMs,
                     onSelectAudioProfile = onSelectAudioProfile,
                     onSelectTransport = onSelectTransport,
                 )
@@ -207,9 +283,9 @@ fun WirelessMicPanel(
         }
     }
 
-    if (showDevicePicker) {
+    if (showMicDevicePicker) {
         AlertDialog(
-            onDismissRequest = { showDevicePicker = false },
+            onDismissRequest = { showMicDevicePicker = false },
             containerColor = SurfaceDark,
             title = {
                 Row(
@@ -217,8 +293,8 @@ fun WirelessMicPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("选择电脑音频输出设备", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    IconButton(onClick = onRefreshDevices, modifier = Modifier.size(32.dp)) {
+                    Text("选择电脑虚拟麦输出设备", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onRefreshMicDevices, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = AccentBlue)
                     }
                 }
@@ -237,7 +313,7 @@ fun WirelessMicPanel(
                                 .border(1.dp, AccentAmber.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
                         ) {
                             Text(
-                                text = "电脑端尚未检测到 VB-Cable。请在电脑端「无线麦克风」标签点击下载安装免费 VB-Cable，并在微信/会议里将麦克风选为 CABLE Output。",
+                                text = "电脑端尚未检测到虚拟声卡。建议在电脑端点击下载免费 VB-Cable，并在微信/会议里将麦克风选为 CABLE Output。",
                                 color = AccentAmber,
                                 fontSize = 12.sp,
                                 lineHeight = 17.sp,
@@ -262,8 +338,8 @@ fun WirelessMicPanel(
                                         RoundedCornerShape(10.dp),
                                     )
                                     .clickable {
-                                        onSelectDevice(dev.name)
-                                        showDevicePicker = false
+                                        onSelectMicDevice(dev.name)
+                                        showMicDevicePicker = false
                                     },
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
@@ -276,12 +352,7 @@ fun WirelessMicPanel(
                                             modifier = Modifier.weight(1f),
                                         )
                                         if (dev.isVirtualCable) {
-                                            Text(
-                                                text = "虚拟麦",
-                                                color = AccentGreen,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                            )
+                                            Text("虚拟麦", color = AccentGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                     Text(
@@ -296,32 +367,161 @@ fun WirelessMicPanel(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showDevicePicker = false }) {
-                    Text("关闭")
+                TextButton(onClick = { showMicDevicePicker = false }) { Text("关闭") }
+            },
+        )
+    }
+
+    if (showSpeakerDevicePicker) {
+        AlertDialog(
+            onDismissRequest = { showSpeakerDevicePicker = false },
+            containerColor = SurfaceDark,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("选择电脑采集声源 (Loopback)", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onRefreshSpeakerDevices, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = AccentBlue)
+                    }
                 }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (spk.devices.isEmpty()) {
+                        Text("未检测到 Windows 系统回采设备，请点击右上角刷新。", color = TextSecondary, fontSize = 13.sp)
+                    } else {
+                        spk.devices.forEach { dev ->
+                            val selected = dev.name.equals(spk.deviceName, ignoreCase = true)
+                            Surface(
+                                color = if (selected) AccentBlue.copy(alpha = 0.2f) else SurfaceElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        1.dp,
+                                        if (selected) AccentBlue else BorderSubtle,
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .clickable {
+                                        onSelectSpeakerDevice(dev.name)
+                                        showSpeakerDevicePicker = false
+                                    },
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "🔊 ${dev.name}",
+                                            color = if (selected) AccentBlue else TextPrimary,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (dev.isDefault || selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (dev.isDefault) {
+                                            Text("系统默认", color = AccentBlue, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    Text(
+                                        text = "${dev.defaultSampleRate}Hz · ${dev.maxInputChannels}ch",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSpeakerDevicePicker = false }) { Text("关闭") }
             },
         )
     }
 }
 
 @Composable
-private fun MicHeroCard(
+private fun AudioRoleSwitcher(
+    role: WirelessAudioRole,
+    compact: Boolean,
+    onSelectRole: (WirelessAudioRole) -> Unit,
+) {
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            WirelessAudioRole.entries.forEach { item ->
+                val selected = item == role
+                val accent = when (item) {
+                    WirelessAudioRole.MIC_ONLY -> AccentGreen
+                    WirelessAudioRole.SPEAKER_ONLY -> AccentBlue
+                    WirelessAudioRole.DUPLEX -> Color(0xFF8B5CF6)
+                }
+                Surface(
+                    color = if (selected) accent.copy(alpha = 0.24f) else Color.Transparent,
+                    shape = RoundedCornerShape(9.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(
+                            width = if (selected) 1.dp else 0.dp,
+                            color = if (selected) accent else Color.Transparent,
+                            shape = RoundedCornerShape(9.dp),
+                        )
+                        .clickable { onSelectRole(item) },
+                ) {
+                    Text(
+                        text = item.shortLabel,
+                        color = if (selected) accent else TextSecondary,
+                        fontSize = if (compact) 11.sp else 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = if (compact) 6.dp else 8.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioHeroCard(
     modifier: Modifier,
+    role: WirelessAudioRole,
     connected: Boolean,
+    isAnyActive: Boolean,
     isMicStreaming: Boolean,
-    isMicMuted: Boolean,
-    displayLevel: Float,
+    isSpeakerStreaming: Boolean,
+    isAudioMuted: Boolean,
+    micLevel: Float,
+    speakerLevel: Float,
     activeSampleRate: Int,
     config: ConnectionConfig,
     status: ServerStatus,
     compact: Boolean,
-    onStartMic: () -> Unit,
-    onStopMic: () -> Unit,
+    onStartAudio: () -> Unit,
+    onStopAudio: () -> Unit,
     onToggleMute: () -> Unit,
     onOpenConnectDialog: () -> Unit,
 ) {
     val vmic = status.virtualMic
-    val pulseTransition = rememberInfiniteTransition(label = "mic_pulse")
+    val spk = status.wirelessSpeaker
+    val pulseTransition = rememberInfiniteTransition(label = "audio_pulse")
     val pulse by pulseTransition.animateFloat(
         initialValue = 0.94f,
         targetValue = 1.12f,
@@ -329,22 +529,29 @@ private fun MicHeroCard(
             animation = tween(durationMillis = 850),
             repeatMode = RepeatMode.Reverse,
         ),
-        label = "mic_pulse_scale",
+        label = "audio_pulse_scale",
     )
+
+    val activeAccent = when (role) {
+        WirelessAudioRole.MIC_ONLY -> AccentGreen
+        WirelessAudioRole.SPEAKER_ONLY -> AccentBlue
+        WirelessAudioRole.DUPLEX -> Color(0xFF8B5CF6)
+    }
 
     val orbColor = when {
         !connected -> BorderSubtle
-        isMicStreaming && isMicMuted -> AccentRed
-        isMicStreaming -> AccentGreen
+        isAnyActive && isAudioMuted -> AccentRed
+        isAnyActive -> activeAccent
         else -> AccentBlue
     }
+    val combinedLevel = maxOf(micLevel, speakerLevel)
 
     Surface(
         color = SurfaceDark,
         shape = RoundedCornerShape(16.dp),
         modifier = modifier.border(
             width = 1.dp,
-            color = if (isMicStreaming) orbColor.copy(alpha = 0.65f) else BorderSubtle,
+            color = if (isAnyActive) orbColor.copy(alpha = 0.65f) else BorderSubtle,
             shape = RoundedCornerShape(16.dp),
         ),
     ) {
@@ -353,9 +560,8 @@ private fun MicHeroCard(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = if (compact) 10.dp else 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 10.dp),
         ) {
-            // Top live status label
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -363,40 +569,46 @@ private fun MicHeroCard(
             ) {
                 val stateLabel = when {
                     !connected -> "未连接电脑"
-                    isMicStreaming && isMicMuted -> "● 已静音（连接保持中）"
-                    isMicStreaming -> "● 无线麦克风 LIVE 收音中"
-                    else -> "● 无线麦克风就绪"
+                    isAnyActive && isAudioMuted -> "● 已静音（连接保持中）"
+                    isMicStreaming && isSpeakerStreaming -> "● 双向耳麦 LIVE（麦 + 音响）"
+                    isSpeakerStreaming -> "● 无线音响 LIVE（播放电脑声音）"
+                    isMicStreaming -> "● 无线麦克风 LIVE（收音中）"
+                    else -> "● ${role.label}就绪"
                 }
                 Text(
                     text = stateLabel,
-                    color = if (isMicStreaming) orbColor else TextPrimary,
+                    color = if (isAnyActive) orbColor else TextPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                val srDisplay = if (role == WirelessAudioRole.SPEAKER_ONLY) spk.sampleRate else activeSampleRate
                 Text(
-                    text = "${activeSampleRate / 1000}kHz · ${config.micTransport.wireValue.uppercase()}",
+                    text = "${srDisplay / 1000}kHz · ${config.micTransport.wireValue.uppercase()}",
                     color = TextSecondary,
                     fontSize = 11.sp,
                 )
             }
 
-            // Center Orb with custom drawn Mic glyph
-            val orbSize = if (compact) 74.dp else 104.dp
-            val coreSize = if (compact) 54.dp else 74.dp
+            // Center Orb with custom drawn Mic / Speaker / Headset glyph
+            val orbSize = if (compact) 68.dp else 96.dp
+            val coreSize = if (compact) 50.dp else 68.dp
             Box(
                 modifier = Modifier
                     .size(orbSize)
                     .clickable {
                         when {
                             !connected -> onOpenConnectDialog()
-                            isMicStreaming -> onToggleMute()
-                            else -> onStartMic()
+                            isAnyActive -> onToggleMute()
+                            else -> onStartAudio()
                         }
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                if (isMicStreaming && !isMicMuted) {
-                    val dynamicScale = pulse + (displayLevel * 0.22f)
+                if (isAnyActive && !isAudioMuted) {
+                    val dynamicScale = pulse + (combinedLevel * 0.22f)
                     Box(
                         modifier = Modifier
                             .size(orbSize)
@@ -422,90 +634,83 @@ private fun MicHeroCard(
                         .background(orbColor.copy(alpha = if (connected) 1f else 0.45f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Canvas(modifier = Modifier.size(if (compact) 26.dp else 34.dp)) {
-                        val w = size.width
-                        val h = size.height
-                        val stroke = Stroke(width = w * 0.095f, cap = StrokeCap.Round)
-                        // Capsule body
-                        drawRoundRect(
-                            color = Color.White,
-                            topLeft = Offset(w * 0.32f, h * 0.10f),
-                            size = Size(w * 0.36f, h * 0.48f),
-                            cornerRadius = CornerRadius(w * 0.18f, w * 0.18f),
-                        )
-                        // Stand U-arc
-                        drawArc(
-                            color = Color.White,
-                            startAngle = 0f,
-                            sweepAngle = 180f,
-                            useCenter = false,
-                            topLeft = Offset(w * 0.18f, h * 0.26f),
-                            size = Size(w * 0.64f, h * 0.44f),
-                            style = stroke,
-                        )
-                        // Stem & base
-                        drawLine(
-                            color = Color.White,
-                            start = Offset(w * 0.5f, h * 0.70f),
-                            end = Offset(w * 0.5f, h * 0.88f),
-                            strokeWidth = w * 0.095f,
-                            cap = StrokeCap.Round,
-                        )
-                        drawLine(
-                            color = Color.White,
-                            start = Offset(w * 0.30f, h * 0.88f),
-                            end = Offset(w * 0.70f, h * 0.88f),
-                            strokeWidth = w * 0.095f,
-                            cap = StrokeCap.Round,
-                        )
-                        // Mute diagonal slash
-                        if (isMicMuted) {
-                            drawLine(
-                                color = Color(0xFF1F2937),
-                                start = Offset(w * 0.14f, h * 0.14f),
-                                end = Offset(w * 0.86f, h * 0.86f),
-                                strokeWidth = w * 0.15f,
-                                cap = StrokeCap.Round,
-                            )
-                            drawLine(
-                                color = Color.White,
-                                start = Offset(w * 0.14f, h * 0.14f),
-                                end = Offset(w * 0.86f, h * 0.86f),
-                                strokeWidth = w * 0.085f,
-                                cap = StrokeCap.Round,
-                            )
-                        }
-                    }
+                    AudioGlyphCanvas(
+                        role = role,
+                        muted = isAudioMuted,
+                        modifier = Modifier.size(if (compact) 25.dp else 32.dp),
+                    )
                 }
             }
 
-            // Real-time 20-segment VU Meter
-            MicVuMeterBar(
-                level = displayLevel,
-                isMuted = isMicMuted,
-                isActive = isMicStreaming,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(if (compact) 14.dp else 18.dp),
-            )
-
-            // Telemetry line
-            if (isMicStreaming) {
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "缓冲 %.0fms · 收包 %d · 丢包 %d · 音量键-可一键静音",
-                        vmic.bufferMs,
-                        vmic.packetsReceived,
-                        vmic.packetsDropped,
-                    ),
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            // VU Meter(s)
+            if (role == WirelessAudioRole.DUPLEX) {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("🎙 麦", color = TextSecondary, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                        AudioVuMeterBar(
+                            level = micLevel,
+                            isMuted = isAudioMuted,
+                            isActive = isMicStreaming,
+                            baseColor = AccentGreen,
+                            modifier = Modifier.weight(1f).height(11.dp),
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("🔊 声", color = TextSecondary, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                        AudioVuMeterBar(
+                            level = speakerLevel,
+                            isMuted = isAudioMuted,
+                            isActive = isSpeakerStreaming,
+                            baseColor = AccentBlue,
+                            modifier = Modifier.weight(1f).height(11.dp),
+                        )
+                    }
+                }
+            } else {
+                AudioVuMeterBar(
+                    level = if (role == WirelessAudioRole.SPEAKER_ONLY) speakerLevel else micLevel,
+                    isMuted = isAudioMuted,
+                    isActive = isAnyActive,
+                    baseColor = activeAccent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (compact) 13.dp else 16.dp),
                 )
             }
+
+            // Role hint or live telemetry
+            val subHint = when {
+                isMicStreaming && isSpeakerStreaming -> String.format(
+                    Locale.US,
+                    "麦缓冲 %.0fms · 丢包 %d | 音响收包 %d · 建议戴耳机防回声",
+                    vmic.bufferMs,
+                    vmic.packetsDropped,
+                    spk.packetsSent,
+                )
+                isSpeakerStreaming -> String.format(
+                    Locale.US,
+                    "%s · 缓冲 %dms · 已收 %d 包 · 系统音量键可直接调音量",
+                    if (config.speakerChannels >= 2) "立体声" else "单声道",
+                    config.speakerBufferMs,
+                    spk.packetsSent,
+                )
+                isMicStreaming -> String.format(
+                    Locale.US,
+                    "缓冲 %.0fms · 收包 %d · 丢包 %d · 音量-键一键静音",
+                    vmic.bufferMs,
+                    vmic.packetsReceived,
+                    vmic.packetsDropped,
+                )
+                else -> role.desc
+            }
+            Text(
+                text = subHint,
+                color = TextSecondary,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
 
             // Primary Action Buttons
             Row(
@@ -520,34 +725,39 @@ private fun MicHeroCard(
                     ) {
                         Text("扫码连接电脑", fontWeight = FontWeight.Bold)
                     }
-                } else if (!isMicStreaming) {
+                } else if (!isAnyActive) {
+                    val startLabel = when (role) {
+                        WirelessAudioRole.MIC_ONLY -> "开启无线麦克风"
+                        WirelessAudioRole.SPEAKER_ONLY -> "开启无线音响"
+                        WirelessAudioRole.DUPLEX -> "开启双向耳麦（麦+音响）"
+                    }
                     Button(
                         modifier = Modifier.weight(1f).height(46.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
-                        onClick = onStartMic,
+                        colors = ButtonDefaults.buttonColors(containerColor = activeAccent),
+                        onClick = onStartAudio,
                     ) {
-                        Text("开启无线麦克风", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        Text(startLabel, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     }
                 } else {
                     Button(
                         modifier = Modifier.weight(1f).height(44.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isMicMuted) AccentAmber else SurfaceElevated,
+                            containerColor = if (isAudioMuted) AccentAmber else SurfaceElevated,
                         ),
                         onClick = onToggleMute,
                     ) {
                         Text(
-                            text = if (isMicMuted) "取消静音" else "一键静音",
-                            color = if (isMicMuted) Color(0xFF111827) else TextPrimary,
+                            text = if (isAudioMuted) "取消静音" else "一键静音",
+                            color = if (isAudioMuted) Color(0xFF111827) else TextPrimary,
                             fontWeight = FontWeight.Bold,
                         )
                     }
                     Button(
                         modifier = Modifier.weight(1f).height(44.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
-                        onClick = onStopMic,
+                        onClick = onStopAudio,
                     ) {
-                        Text("停止麦克风", color = Color.White, fontWeight = FontWeight.Bold)
+                        Text("停止", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -556,10 +766,108 @@ private fun MicHeroCard(
 }
 
 @Composable
-private fun MicVuMeterBar(
+private fun AudioGlyphCanvas(
+    role: WirelessAudioRole,
+    muted: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = w * 0.095f, cap = StrokeCap.Round)
+
+        when (role) {
+            WirelessAudioRole.MIC_ONLY -> {
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(w * 0.32f, h * 0.10f),
+                    size = Size(w * 0.36f, h * 0.48f),
+                    cornerRadius = CornerRadius(w * 0.18f, w * 0.18f),
+                )
+                drawArc(
+                    color = Color.White,
+                    startAngle = 0f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.18f, h * 0.26f),
+                    size = Size(w * 0.64f, h * 0.44f),
+                    style = stroke,
+                )
+                drawLine(Color.White, Offset(w * 0.5f, h * 0.70f), Offset(w * 0.5f, h * 0.88f), w * 0.095f, StrokeCap.Round)
+                drawLine(Color.White, Offset(w * 0.30f, h * 0.88f), Offset(w * 0.70f, h * 0.88f), w * 0.095f, StrokeCap.Round)
+            }
+
+            WirelessAudioRole.SPEAKER_ONLY -> {
+                val cone = Path().apply {
+                    moveTo(w * 0.12f, h * 0.36f)
+                    lineTo(w * 0.32f, h * 0.36f)
+                    lineTo(w * 0.56f, h * 0.16f)
+                    lineTo(w * 0.56f, h * 0.84f)
+                    lineTo(w * 0.32f, h * 0.64f)
+                    lineTo(w * 0.12f, h * 0.64f)
+                    close()
+                }
+                drawPath(cone, color = Color.White)
+                drawArc(
+                    color = Color.White,
+                    startAngle = -45f,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.50f, h * 0.28f),
+                    size = Size(w * 0.26f, h * 0.44f),
+                    style = stroke,
+                )
+                drawArc(
+                    color = Color.White,
+                    startAngle = -50f,
+                    sweepAngle = 100f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.54f, h * 0.14f),
+                    size = Size(w * 0.38f, h * 0.72f),
+                    style = stroke,
+                )
+            }
+
+            WirelessAudioRole.DUPLEX -> {
+                // Headset arc + earcups + boom mic
+                drawArc(
+                    color = Color.White,
+                    startAngle = 180f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.14f, h * 0.14f),
+                    size = Size(w * 0.72f, h * 0.64f),
+                    style = stroke,
+                )
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(w * 0.08f, h * 0.44f),
+                    size = Size(w * 0.18f, h * 0.32f),
+                    cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
+                )
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(w * 0.74f, h * 0.44f),
+                    size = Size(w * 0.18f, h * 0.32f),
+                    cornerRadius = CornerRadius(w * 0.08f, w * 0.08f),
+                )
+                drawLine(Color.White, Offset(w * 0.80f, h * 0.74f), Offset(w * 0.54f, h * 0.88f), w * 0.085f, StrokeCap.Round)
+            }
+        }
+
+        if (muted) {
+            drawLine(Color(0xFF1F2937), Offset(w * 0.14f, h * 0.14f), Offset(w * 0.86f, h * 0.86f), w * 0.15f, StrokeCap.Round)
+            drawLine(Color.White, Offset(w * 0.14f, h * 0.14f), Offset(w * 0.86f, h * 0.86f), w * 0.085f, StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+private fun AudioVuMeterBar(
     level: Float,
     isMuted: Boolean,
     isActive: Boolean,
+    baseColor: Color,
     modifier: Modifier = Modifier,
 ) {
     val segments = 22
@@ -574,7 +882,7 @@ private fun MicVuMeterBar(
                 !lit -> SurfaceElevated
                 i >= (segments * 0.85f).toInt() -> AccentRed
                 i >= (segments * 0.65f).toInt() -> AccentAmber
-                else -> AccentGreen
+                else -> baseColor
             }
             val x = i * (segWidth + gap)
             drawRoundRect(
@@ -588,7 +896,7 @@ private fun MicVuMeterBar(
 }
 
 @Composable
-private fun PcDeviceRouteCard(
+private fun PcMicRouteCard(
     status: ServerStatus,
     connected: Boolean,
     onOpenPicker: () -> Unit,
@@ -611,44 +919,88 @@ private fun PcDeviceRouteCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (vmic.vbCableInstalled) "电脑虚拟麦路由 (VB-Cable 就绪)" else "电脑音频输出设备（建议装 VB-Cable）",
+                    text = if (vmic.vbCableInstalled) "🎙 电脑虚拟麦路由 (虚拟声卡就绪)" else "🎙 电脑虚拟麦路由（请先装 VB-Cable）",
                     color = accent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = vmic.deviceName.ifBlank { if (connected) "点击选择电脑输出设备" else "连接电脑后自动检测 CABLE Input" },
+                    text = vmic.deviceName.ifBlank { if (connected) "点击选择电脑虚拟声卡输出" else "连接电脑后自动检测虚拟声卡" },
                     color = TextPrimary,
                     fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (vmic.vbCableInstalled && vmic.deviceIsVirtualCable) {
-                    Text(
-                        text = "电脑端微信 / 腾讯会议 / 游戏麦克风请选择「CABLE Output」",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
             if (connected) {
-                OutlinedButton(
-                    onClick = onOpenPicker,
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    Text("切换", fontSize = 12.sp)
+                OutlinedButton(onClick = onOpenPicker, modifier = Modifier.height(32.dp)) {
+                    Text("切换", fontSize = 11.sp)
                 }
                 Spacer(modifier = Modifier.width(4.dp))
-                IconButton(onClick = onRefresh, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "刷新设备", tint = TextSecondary)
+                IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextSecondary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcSpeakerRouteCard(
+    status: ServerStatus,
+    connected: Boolean,
+    onOpenPicker: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val spk = status.wirelessSpeaker
+    val accent = when {
+        !connected -> TextSecondary
+        spk.loopbackAvailable -> AccentBlue
+        else -> AccentAmber
+    }
+    Surface(
+        color = SurfaceDark,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+            .clickable(enabled = connected) { onOpenPicker() },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (spk.loopbackAvailable) "🔊 电脑采集声源 (WASAPI Loopback 就绪)" else "🔊 电脑采集声源（未检测到回采设备）",
+                    color = accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = spk.deviceName.ifBlank { if (connected) "默认采集当前 Windows 播放声音" else "连接电脑后自动获取默认播放设备" },
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (connected) {
+                OutlinedButton(onClick = onOpenPicker, modifier = Modifier.height(32.dp)) {
+                    Text("切换", fontSize = 11.sp)
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextSecondary)
                 }
             }
         }
@@ -748,13 +1100,18 @@ private fun ScreenStatePolicyCard(
 }
 
 @Composable
-private fun MicAudioTuningCard(
+private fun AudioTuningCard(
     config: ConnectionConfig,
+    wantsMic: Boolean,
+    wantsSpeaker: Boolean,
     expanded: Boolean,
     onToggleExpanded: (() -> Unit)?,
     onUpdateGain: (Float) -> Unit,
     onUpdateNoiseGate: (Boolean, Float) -> Unit,
     onUpdateJitterBufferMs: (Int) -> Unit,
+    onUpdateSpeakerVolume: (Float) -> Unit,
+    onUpdateSpeakerChannels: (Int) -> Unit,
+    onUpdateSpeakerBufferMs: (Int) -> Unit,
     onSelectAudioProfile: (MicAudioProfile) -> Unit,
     onSelectTransport: (MicTransportMode) -> Unit,
 ) {
@@ -795,33 +1152,6 @@ private fun MicAudioTuningCard(
             }
 
             if (expanded) {
-                // Audio capture profile
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    MicAudioProfile.entries.forEach { profile ->
-                        val sel = config.micAudioProfile == profile
-                        Surface(
-                            color = if (sel) AccentGreen.copy(alpha = 0.18f) else SurfaceElevated,
-                            shape = RoundedCornerShape(9.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .border(1.dp, if (sel) AccentGreen else BorderSubtle, RoundedCornerShape(9.dp))
-                                .clickable { onSelectAudioProfile(profile) },
-                        ) {
-                            Text(
-                                text = profile.label,
-                                color = if (sel) AccentGreen else TextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(vertical = 7.dp),
-                            )
-                        }
-                    }
-                }
-
                 // Transport mode (UDP vs WS fallback)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -849,63 +1179,143 @@ private fun MicAudioTuningCard(
                     }
                 }
 
-                // Gain slider
-                Column {
-                    Text(
-                        text = String.format(Locale.US, "麦克风增益: %.2fx", config.micGain),
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                    )
-                    Slider(
-                        value = config.micGain,
-                        onValueChange = onUpdateGain,
-                        valueRange = 0.2f..3.0f,
-                    )
-                }
-
-                // Noise gate toggle + threshold
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("电脑端降噪门限", color = TextPrimary, fontSize = 13.sp)
-                        Text("自动截断环境风扇/键盘底噪", color = TextSecondary, fontSize = 11.sp)
+                if (wantsSpeaker) {
+                    // Stereo vs Mono
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(2 to "立体声 (Hi-Fi 推荐)", 1 to "单声道 (省流量)").forEach { (ch, label) ->
+                            val sel = config.speakerChannels == ch
+                            Surface(
+                                color = if (sel) AccentBlue.copy(alpha = 0.18f) else SurfaceElevated,
+                                shape = RoundedCornerShape(9.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .border(1.dp, if (sel) AccentBlue else BorderSubtle, RoundedCornerShape(9.dp))
+                                    .clickable { onUpdateSpeakerChannels(ch) },
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (sel) AccentBlue else TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 7.dp),
+                                )
+                            }
+                        }
                     }
-                    Switch(
-                        checked = config.micNoiseGateEnabled,
-                        onCheckedChange = { onUpdateNoiseGate(it, config.micNoiseGateDb) },
-                    )
-                }
 
-                if (config.micNoiseGateEnabled) {
                     Column {
                         Text(
-                            text = String.format(Locale.US, "降噪门限阈值: %.0f dB", config.micNoiseGateDb),
+                            text = String.format(Locale.US, "音响音量倍率: %.2fx", config.speakerVolume),
                             color = TextSecondary,
                             fontSize = 12.sp,
                         )
                         Slider(
-                            value = config.micNoiseGateDb,
-                            onValueChange = { onUpdateNoiseGate(true, it) },
-                            valueRange = -60f..-20f,
+                            value = config.speakerVolume,
+                            onValueChange = onUpdateSpeakerVolume,
+                            valueRange = 0.0f..2.0f,
+                        )
+                    }
+
+                    Column {
+                        Text(
+                            text = "音响播放缓冲: ${config.speakerBufferMs} ms（越低音画越同步）",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                        Slider(
+                            value = config.speakerBufferMs.toFloat(),
+                            onValueChange = { onUpdateSpeakerBufferMs(it.toInt()) },
+                            valueRange = 20f..120f,
                         )
                     }
                 }
 
-                // Jitter buffer latency slider
-                Column {
-                    Text(
-                        text = "抗抖动缓冲延迟: ${config.micJitterBufferMs} ms（越低越跟手，卡顿时适当调高）",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                    )
-                    Slider(
-                        value = config.micJitterBufferMs.toFloat(),
-                        onValueChange = { onUpdateJitterBufferMs(it.toInt()) },
-                        valueRange = 20f..120f,
-                    )
+                if (wantsMic) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MicAudioProfile.entries.forEach { profile ->
+                            val sel = config.micAudioProfile == profile
+                            Surface(
+                                color = if (sel) AccentGreen.copy(alpha = 0.18f) else SurfaceElevated,
+                                shape = RoundedCornerShape(9.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .border(1.dp, if (sel) AccentGreen else BorderSubtle, RoundedCornerShape(9.dp))
+                                    .clickable { onSelectAudioProfile(profile) },
+                            ) {
+                                Text(
+                                    text = profile.label,
+                                    color = if (sel) AccentGreen else TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Column {
+                        Text(
+                            text = String.format(Locale.US, "麦克风增益: %.2fx", config.micGain),
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                        )
+                        Slider(
+                            value = config.micGain,
+                            onValueChange = onUpdateGain,
+                            valueRange = 0.2f..3.0f,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("电脑端降噪门限", color = TextPrimary, fontSize = 13.sp)
+                            Text("自动截断环境风扇/键盘底噪", color = TextSecondary, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = config.micNoiseGateEnabled,
+                            onCheckedChange = { onUpdateNoiseGate(it, config.micNoiseGateDb) },
+                        )
+                    }
+
+                    if (config.micNoiseGateEnabled) {
+                        Column {
+                            Text(
+                                text = String.format(Locale.US, "降噪门限阈值: %.0f dB", config.micNoiseGateDb),
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                            )
+                            Slider(
+                                value = config.micNoiseGateDb,
+                                onValueChange = { onUpdateNoiseGate(true, it) },
+                                valueRange = -60f..-20f,
+                            )
+                        }
+                    }
+
+                    Column {
+                        Text(
+                            text = "麦克风抗抖动缓冲: ${config.micJitterBufferMs} ms",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                        Slider(
+                            value = config.micJitterBufferMs.toFloat(),
+                            onValueChange = { onUpdateJitterBufferMs(it.toInt()) },
+                            valueRange = 20f..120f,
+                        )
+                    }
                 }
             }
         }

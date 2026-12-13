@@ -6,6 +6,9 @@ from dataclasses import dataclass
 UDP_MIC_MAGIC = b"VM"
 UDP_MIC_VERSION = 1
 
+UDP_SPEAKER_MAGIC = b"VS"
+UDP_SPEAKER_VERSION = 1
+
 
 @dataclass(frozen=True)
 class UdpMousePacket:
@@ -23,6 +26,19 @@ class UdpMicPacket:
     pcm16: bytes
 
 
+@dataclass(frozen=True)
+class UdpSpeakerPacket:
+    channels: int
+    seq: int
+    sample_rate: int
+    pcm16: bytes
+
+
+@dataclass(frozen=True)
+class UdpSpeakerRegisterPacket:
+    token: str
+
+
 def encode_udp_mic_packet(
     token: str,
     seq: int,
@@ -30,7 +46,7 @@ def encode_udp_mic_packet(
     pcm16: bytes,
 ) -> bytes:
     """
-    Binary UDP audio packet format (low-overhead, fits single MTU for 10ms @ 48kHz):
+    Binary UDP audio packet format (Phone Mic -> PC):
       [0..1]  Magic b"VM"
       [2]     Version uint8 (1)
       [3]     Token length uint8 (N)
@@ -75,11 +91,57 @@ def parse_udp_mic_packet(data: bytes) -> UdpMicPacket | None:
     return UdpMicPacket(token=token, seq=seq, sample_rate=sample_rate, pcm16=pcm16)
 
 
-def parse_udp_packet(data: bytes) -> UdpMousePacket | UdpMicPacket | str | None:
+def encode_udp_speaker_packet(
+    channels: int,
+    seq: int,
+    sample_rate: int,
+    pcm16: bytes,
+) -> bytes:
+    """
+    Binary UDP/WS speaker audio packet format (PC System Audio -> Phone/Tablet Speaker):
+      [0..1]   Magic b"VS"
+      [2]      Version uint8 (1)
+      [3]      Channels uint8 (1=mono, 2=stereo)
+      [4..7]   Sequence number uint32 big-endian
+      [8..11]  Sample rate uint32 big-endian
+      [12..]   Raw PCM16 little-endian interleaved audio payload
+    """
+    ch = 2 if channels >= 2 else 1
+    header = struct.pack(
+        "!2sBBII",
+        UDP_SPEAKER_MAGIC,
+        UDP_SPEAKER_VERSION,
+        ch,
+        seq & 0xFFFFFFFF,
+        max(8000, int(sample_rate)),
+    )
+    return header + pcm16
+
+
+def parse_udp_speaker_packet(data: bytes) -> UdpSpeakerPacket | None:
+    if len(data) <= 12 or data[:2] != UDP_SPEAKER_MAGIC:
+        return None
+    _, version, channels, seq, sample_rate = struct.unpack("!2sBBII", data[:12])
+    if version != UDP_SPEAKER_VERSION:
+        return None
+    if channels not in (1, 2):
+        return None
+    if sample_rate < 8000 or sample_rate > 96000:
+        return None
+    pcm16 = data[12:]
+    if len(pcm16) < channels * 2:
+        return None
+    return UdpSpeakerPacket(channels=channels, seq=seq, sample_rate=sample_rate, pcm16=pcm16)
+
+
+def parse_udp_packet(
+    data: bytes,
+) -> UdpMousePacket | UdpMicPacket | UdpSpeakerRegisterPacket | str | None:
     """
     Parse compact UDP payloads:
       - Binary b"VM..." -> UdpMicPacket
       - "DISCOVER" -> returns "DISCOVER"
+      - "SREG|<token>" -> UdpSpeakerRegisterPacket(token)
       - "M|<token>|<dx>|<dy>" -> UdpMousePacket("M", ...)
       - "W|<token>|<dx>|<dy>" -> UdpMousePacket("W", ...)
     """
@@ -95,6 +157,9 @@ def parse_udp_packet(data: bytes) -> UdpMousePacket | UdpMicPacket | str | None:
         return "DISCOVER"
 
     parts = text.split("|")
+    if len(parts) == 2 and parts[0] == "SREG" and parts[1]:
+        return UdpSpeakerRegisterPacket(token=parts[1])
+
     if len(parts) != 4:
         return None
     kind, token, raw_dx, raw_dy = parts

@@ -17,6 +17,7 @@ import qrcode
 from PIL import Image
 
 from . import __version__
+from .audio_stream import SystemAudioStreamer
 from .config import AppConfig, save_config
 from .overlay import (
     GWL_EXSTYLE,
@@ -176,6 +177,7 @@ class VibeRemoteDesktopApp:
         cfg: AppConfig,
         hub: ServerStateHub,
         virtual_mic: VirtualMicEngine | None = None,
+        speaker_streamer: SystemAudioStreamer | None = None,
         lan_ip: str,
         pair_uri: str,
         pair_url: str,
@@ -187,6 +189,7 @@ class VibeRemoteDesktopApp:
         self.cfg = cfg
         self.hub = hub
         self.virtual_mic = virtual_mic or VirtualMicEngine(cfg.virtual_mic)
+        self.speaker_streamer = speaker_streamer or SystemAudioStreamer(cfg.wireless_speaker)
         self.lan_ip = lan_ip
         self.pair_uri = pair_uri
         self.pair_url = pair_url
@@ -299,7 +302,7 @@ class VibeRemoteDesktopApp:
 
         self.mic_header_badge = ctk.CTkLabel(
             right_h,
-            text=" 🎙 麦克风待机 ",
+            text=" 🎙 麦待机 ",
             font=("Microsoft YaHei UI", 11, "bold"),
             fg_color=ELEVATED_DARK,
             text_color=TEXT_MUTED,
@@ -307,7 +310,19 @@ class VibeRemoteDesktopApp:
             padx=8,
             pady=4,
         )
-        self.mic_header_badge.pack(side="left", padx=(0, 8))
+        self.mic_header_badge.pack(side="left", padx=(0, 6))
+
+        self.speaker_header_badge = ctk.CTkLabel(
+            right_h,
+            text=" 🔊 音响待机 ",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg_color=ELEVATED_DARK,
+            text_color=TEXT_MUTED,
+            corner_radius=10,
+            padx=8,
+            pady=4,
+        )
+        self.speaker_header_badge.pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             right_h,
@@ -332,7 +347,7 @@ class VibeRemoteDesktopApp:
         )
         tabs.pack(fill="both", expand=True, padx=16, pady=(0, 14))
         tab_home = tabs.add("控制台与扫码配对")
-        tab_mic = tabs.add("🎙 无线麦克风 (VB-Cable)")
+        tab_mic = tabs.add("🎧 无线音频 (麦 / 音响)")
         tab_settings = tabs.add("热词 · AI润色 · 更新配置")
 
         self._build_home_tab(tab_home)
@@ -757,7 +772,7 @@ class VibeRemoteDesktopApp:
         save_row.pack(fill="x", pady=(2, 8))
         ctk.CTkButton(
             save_row,
-            text="保存麦克风配置",
+            text="保存无线音频配置",
             font=("Microsoft YaHei UI", 12, "bold"),
             fg_color=ACCENT_BLUE,
             hover_color="#2563EB",
@@ -767,7 +782,113 @@ class VibeRemoteDesktopApp:
         self.mic_save_lbl = ctk.CTkLabel(save_row, text="", font=("Microsoft YaHei UI", 12), text_color=ACCENT_GREEN)
         self.mic_save_lbl.pack(side="left", padx=12)
 
+        # 4. Wireless Speaker Card (PC System Audio -> Phone/Tablet Speaker via WASAPI Loopback)
+        spk_card = ctk.CTkFrame(
+            scroll, fg_color=CARD_DARK, corner_radius=14, border_width=1, border_color=BORDER_DARK
+        )
+        spk_card.pack(fill="x", pady=(6, 10))
+
+        spk_hdr = ctk.CTkFrame(spk_card, fg_color="transparent")
+        spk_hdr.pack(fill="x", padx=16, pady=(12, 6))
+        ctk.CTkLabel(
+            spk_hdr,
+            text="🔊 无线音响（电脑声音 → 手机/平板播放，免虚拟声卡）",
+            font=("Microsoft YaHei UI", 13, "bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(side="left")
+        ctk.CTkButton(
+            spk_hdr,
+            text="刷新回采声源",
+            width=96,
+            height=26,
+            font=("Microsoft YaHei UI", 11),
+            fg_color=ELEVATED_DARK,
+            hover_color=BORDER_DARK,
+            command=self._refresh_speaker_devices,
+        ).pack(side="right")
+
+        spk_dev_row = ctk.CTkFrame(spk_card, fg_color="transparent")
+        spk_dev_row.pack(fill="x", padx=16, pady=(2, 8))
+        ctk.CTkLabel(
+            spk_dev_row,
+            text="电脑采集声源：",
+            font=("Microsoft YaHei UI", 12),
+            text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 8))
+        self.spk_device_var = tk.StringVar(value="（正在扫描 WASAPI Loopback 设备）")
+        self.spk_device_menu = ctk.CTkOptionMenu(
+            spk_dev_row,
+            variable=self.spk_device_var,
+            values=["（正在扫描 WASAPI Loopback 设备）"],
+            fg_color=ELEVATED_DARK,
+            button_color=BORDER_DARK,
+            button_hover_color=ACCENT_BLUE,
+            dropdown_fg_color=CARD_DARK,
+            font=("Microsoft YaHei UI", 12),
+            command=self._on_select_speaker_device,
+        )
+        self.spk_device_menu.pack(side="left", fill="x", expand=True)
+
+        spk_live_row = ctk.CTkFrame(spk_card, fg_color="transparent")
+        spk_live_row.pack(fill="x", padx=16, pady=(2, 4))
+        self.spk_live_lbl = ctk.CTkLabel(
+            spk_live_row,
+            text="● 当前待机（在手机/平板切换「音响」或「麦+音响」即可开启）",
+            font=("Microsoft YaHei UI", 12, "bold"),
+            text_color=TEXT_MUTED,
+        )
+        self.spk_live_lbl.pack(side="left")
+        self.spk_stats_lbl = ctk.CTkLabel(
+            spk_live_row,
+            text="48000Hz · 立体声 · 已发包: 0",
+            font=("Consolas", 11),
+            text_color=TEXT_MUTED,
+        )
+        self.spk_stats_lbl.pack(side="right")
+
+        self.spk_vu_bar = ctk.CTkProgressBar(
+            spk_card,
+            height=12,
+            corner_radius=6,
+            fg_color=BG_DARK,
+            progress_color=ACCENT_BLUE,
+        )
+        self.spk_vu_bar.set(0.0)
+        self.spk_vu_bar.pack(fill="x", padx=16, pady=(2, 10))
+
+        spk_ctrl_row = ctk.CTkFrame(spk_card, fg_color="transparent")
+        spk_ctrl_row.pack(fill="x", padx=16, pady=(0, 12))
+        self.spk_mute_var = tk.BooleanVar(value=False)
+        ctk.CTkSwitch(
+            spk_ctrl_row,
+            text="静音发送",
+            variable=self.spk_mute_var,
+            font=("Microsoft YaHei UI", 12),
+            progress_color=ACCENT_RED,
+            command=self._on_toggle_speaker_mute,
+        ).pack(side="left", padx=(0, 18))
+
+        self.spk_vol_lbl = ctk.CTkLabel(
+            spk_ctrl_row,
+            text=f"发送音量：{self.cfg.wireless_speaker.volume:.2f}x",
+            font=("Microsoft YaHei UI", 12),
+            text_color=TEXT_PRIMARY,
+            width=124,
+            anchor="w",
+        )
+        self.spk_vol_lbl.pack(side="left")
+        self.spk_vol_slider = ctk.CTkSlider(
+            spk_ctrl_row,
+            from_=0.0,
+            to=2.0,
+            number_of_steps=40,
+            command=self._on_speaker_vol_slide,
+        )
+        self.spk_vol_slider.set(self.cfg.wireless_speaker.volume)
+        self.spk_vol_slider.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
         self._refresh_mic_devices()
+        self._refresh_speaker_devices()
 
     def _refresh_mic_devices(self) -> None:
         devices = self.virtual_mic.refresh_devices()
@@ -884,6 +1005,85 @@ class VibeRemoteDesktopApp:
         self.mic_stats_lbl.configure(
             text=f"缓冲: {buf_ms:.0f}ms · {sr}Hz · 丢包: {dropped} · 欠载: {underruns}"
         )
+
+    def _refresh_speaker_devices(self) -> None:
+        devices = self.speaker_streamer.refresh_devices()
+        st = self.speaker_streamer.get_status(include_devices=False)
+        names = [d.name for d in devices] if devices else ["（未检测到 WASAPI Loopback 设备）"]
+        self.spk_device_menu.configure(values=names)
+        current_name = st.get("device_name") or ""
+        if current_name and current_name in names:
+            self.spk_device_var.set(current_name)
+        else:
+            self.spk_device_var.set(names[0])
+        self._apply_speaker_status_ui(st)
+
+    def _on_select_speaker_device(self, choice: str) -> None:
+        if choice.startswith("（"):
+            return
+        self.speaker_streamer.select_device(choice)
+        self.cfg.wireless_speaker.device_name = choice
+        self._append_log(f"🔊 已切换无线音响回采声源: {choice}")
+        self._apply_speaker_status_ui(self.speaker_streamer.get_status(include_devices=False))
+
+    def _on_toggle_speaker_mute(self) -> None:
+        muted = bool(self.spk_mute_var.get())
+        self.speaker_streamer.set_muted(muted)
+        self._apply_speaker_status_ui(self.speaker_streamer.get_status(include_devices=False))
+
+    def _on_speaker_vol_slide(self, value: float) -> None:
+        v = round(float(value), 2)
+        self.spk_vol_lbl.configure(text=f"发送音量：{v:.2f}x")
+        self.speaker_streamer.set_volume(v)
+
+    def _apply_speaker_status_ui(self, st: dict) -> None:
+        active = bool(st.get("active", False))
+        muted = bool(st.get("muted", False))
+        level = float(st.get("level", 0.0))
+        dev_name = str(st.get("device_name", "") or "默认系统音频")
+        sr = int(st.get("sample_rate", 48000))
+        ch = int(st.get("channels", 2))
+        sent = int(st.get("packets_sent", 0))
+        transport = str(st.get("transport", "udp")).upper()
+
+        if self.spk_mute_var.get() != muted:
+            self.spk_mute_var.set(muted)
+
+        self.spk_vu_bar.set(max(0.0, min(1.0, level)))
+        if active and not muted:
+            self.spk_vu_bar.configure(progress_color=ACCENT_BLUE if level < 0.85 else ACCENT_AMBER)
+            self.speaker_header_badge.configure(
+                text=" 🔊 音响 LIVE ", fg_color="#1E3A8A", text_color="#93C5FD"
+            )
+            self.spk_live_lbl.configure(
+                text=f"● 正在传给手机/平板 ({transport}) <- {dev_name}",
+                text_color=ACCENT_BLUE,
+            )
+        elif active and muted:
+            self.spk_vu_bar.configure(progress_color=ACCENT_RED)
+            self.speaker_header_badge.configure(
+                text=" 🔇 音响静音 ", fg_color="#7F1D1D", text_color="#FCA5A5"
+            )
+            self.spk_live_lbl.configure(
+                text=f"● 无线音响已静音 <- {dev_name}",
+                text_color=ACCENT_RED,
+            )
+        else:
+            self.spk_vu_bar.configure(progress_color=BORDER_DARK)
+            self.speaker_header_badge.configure(
+                text=" 🔊 音响待机 ", fg_color=ELEVATED_DARK, text_color=TEXT_MUTED
+            )
+            err = st.get("error")
+            if err:
+                self.spk_live_lbl.configure(text=f"⚠ {err}", text_color=ACCENT_RED)
+            else:
+                self.spk_live_lbl.configure(
+                    text="● 当前待机（在手机/平板切换「音响」或「麦+音响」即可开启）",
+                    text_color=TEXT_MUTED,
+                )
+
+        ch_label = "立体声" if ch >= 2 else "单声道"
+        self.spk_stats_lbl.configure(text=f"{sr}Hz · {ch_label} · 已发包: {sent}")
 
     def _build_settings_tab(self, parent: ctk.CTkFrame) -> None:
         scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
@@ -1091,6 +1291,9 @@ class VibeRemoteDesktopApp:
                 elif ev.kind == "mic":
                     if isinstance(ev.payload, dict):
                         self._apply_mic_status_ui(ev.payload)
+                elif ev.kind == "speaker":
+                    if isinstance(ev.payload, dict):
+                        self._apply_speaker_status_ui(ev.payload)
                 elif ev.kind == "overlay":
                     st, msg, hide_ms = ev.payload  # type: ignore[misc]
                     self.overlay.show(st, msg, hide_ms)

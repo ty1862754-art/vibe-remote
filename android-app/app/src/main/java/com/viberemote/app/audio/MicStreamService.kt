@@ -29,9 +29,9 @@ data class ScreenPowerState(
 )
 
 /**
- * In-process bridge between MainActivity (which owns RemoteClient/WirelessMicStreamer) and
- * MicStreamService (which holds the Android microphone ForegroundService, WakeLock, WifiLock,
- * notification actions, and screen on/off BroadcastReceiver).
+ * In-process bridge between MainActivity and MicStreamService (which holds the Android
+ * ForegroundService for microphone and/or mediaPlayback, WakeLock, WifiLock, notification
+ * quick actions, and screen on/off BroadcastReceiver).
  */
 object MicRuntimeBridge {
     private val _screenPower = MutableStateFlow(ScreenPowerState())
@@ -66,6 +66,8 @@ class MicStreamService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var isMuted: Boolean = false
+    private var enableMic: Boolean = true
+    private var enableSpeaker: Boolean = false
     private var targetDeviceName: String = ""
     private var receiverRegistered: Boolean = false
 
@@ -76,7 +78,7 @@ class MicStreamService : Service() {
                     MicRuntimeBridge.setScreenOn(false)
                     when (MicRuntimeBridge.screenOffPolicy) {
                         MicScreenOffPolicy.KEEP_LIVE -> {
-                            updateNotification("息屏后台收音中")
+                            updateNotification("息屏后台运行中")
                         }
                         MicScreenOffPolicy.AUTO_MUTE -> {
                             if (!isMuted) {
@@ -98,7 +100,7 @@ class MicStreamService : Service() {
                         MicRuntimeBridge.setAutoMutedByScreenOff(false)
                         MicRuntimeBridge.onScreenOffAutoMute?.invoke(false)
                         isMuted = false
-                        updateNotification("已亮屏恢复收音")
+                        updateNotification("已亮屏恢复运行")
                     }
                 }
             }
@@ -132,20 +134,27 @@ class MicStreamService : Service() {
             }
             ACTION_UPDATE -> {
                 isMuted = intent.getBooleanExtra(EXTRA_MUTED, isMuted)
+                enableMic = intent.getBooleanExtra(EXTRA_ENABLE_MIC, enableMic)
+                enableSpeaker = intent.getBooleanExtra(EXTRA_ENABLE_SPEAKER, enableSpeaker)
                 targetDeviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty().ifBlank { targetDeviceName }
                 updateNotification()
                 return START_STICKY
             }
             else -> {
                 isMuted = intent?.getBooleanExtra(EXTRA_MUTED, false) ?: false
+                enableMic = intent?.getBooleanExtra(EXTRA_ENABLE_MIC, true) ?: true
+                enableSpeaker = intent?.getBooleanExtra(EXTRA_ENABLE_SPEAKER, false) ?: false
                 targetDeviceName = intent?.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
                 val notification = buildNotification()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-                    )
+                    val fgsType = when {
+                        enableMic && enableSpeaker ->
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        enableSpeaker -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    }
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
@@ -169,9 +178,9 @@ class MicStreamService : Service() {
     private fun acquireLocks() {
         runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VibeRemote::WirelessMicWakeLock").apply {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VibeRemote::WirelessAudioWakeLock").apply {
                 setReferenceCounted(false)
-                acquire(4 * 60 * 60 * 1000L) // up to 4 hours per active session
+                acquire(6 * 60 * 60 * 1000L)
             }
         }
         runCatching {
@@ -182,7 +191,7 @@ class MicStreamService : Service() {
                 @Suppress("DEPRECATION")
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
-            wifiLock = wm.createWifiLock(lockMode, "VibeRemote::WirelessMicWifiLock").apply {
+            wifiLock = wm.createWifiLock(lockMode, "VibeRemote::WirelessAudioWifiLock").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -204,10 +213,10 @@ class MicStreamService : Service() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "无线麦克风后台收音",
+            "无线音频后台服务（麦/音响）",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "将手机/平板麦克风作为电脑无线麦克风输入时保持后台连接"
+            description = "将手机/平板作为电脑无线麦克风或无线音响时保持后台运行"
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -245,9 +254,19 @@ class MicStreamService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val title = if (isMuted) "VibeRemote 无线麦克风（已静音）" else "VibeRemote 无线麦克风收音中"
-        val dest = if (targetDeviceName.isNotBlank()) " -> $targetDeviceName" else ""
-        val content = customHint ?: if (isMuted) "麦克风已静音$dest" else "正在向电脑传输声音$dest"
+        val modeTitle = when {
+            enableMic && enableSpeaker -> "VibeRemote 无线耳麦（麦+音响）"
+            enableSpeaker -> "VibeRemote 无线音响"
+            else -> "VibeRemote 无线麦克风"
+        }
+        val title = if (isMuted) "$modeTitle（已静音）" else "$modeTitle 运行中"
+        val dest = if (targetDeviceName.isNotBlank()) " · $targetDeviceName" else ""
+        val content = customHint ?: when {
+            isMuted -> "当前已静音$dest"
+            enableMic && enableSpeaker -> "双向语音收放中$dest"
+            enableSpeaker -> "正在播放电脑系统声音$dest"
+            else -> "正在向电脑传输麦克风$dest"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -272,21 +291,39 @@ class MicStreamService : Service() {
 
         const val EXTRA_MUTED = "extra_muted"
         const val EXTRA_DEVICE_NAME = "extra_device_name"
+        const val EXTRA_ENABLE_MIC = "extra_enable_mic"
+        const val EXTRA_ENABLE_SPEAKER = "extra_enable_speaker"
 
-        fun start(context: Context, muted: Boolean, deviceName: String) {
+        fun start(
+            context: Context,
+            muted: Boolean,
+            deviceName: String,
+            enableMic: Boolean = true,
+            enableSpeaker: Boolean = false,
+        ) {
             val intent = Intent(context, MicStreamService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_MUTED, muted)
                 putExtra(EXTRA_DEVICE_NAME, deviceName)
+                putExtra(EXTRA_ENABLE_MIC, enableMic)
+                putExtra(EXTRA_ENABLE_SPEAKER, enableSpeaker)
             }
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun update(context: Context, muted: Boolean, deviceName: String) {
+        fun update(
+            context: Context,
+            muted: Boolean,
+            deviceName: String,
+            enableMic: Boolean = true,
+            enableSpeaker: Boolean = false,
+        ) {
             val intent = Intent(context, MicStreamService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_MUTED, muted)
                 putExtra(EXTRA_DEVICE_NAME, deviceName)
+                putExtra(EXTRA_ENABLE_MIC, enableMic)
+                putExtra(EXTRA_ENABLE_SPEAKER, enableSpeaker)
             }
             runCatching { context.startService(intent) }
         }

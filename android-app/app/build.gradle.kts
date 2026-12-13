@@ -12,8 +12,8 @@ android {
         applicationId = "com.viberemote.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.7.1"
+        versionCode = 11
+        versionName = "0.8.0"
     }
 
     val keystoreFile = file("viberemote-signing.p12")

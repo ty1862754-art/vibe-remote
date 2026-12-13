@@ -6,10 +6,16 @@ import socket
 from typing import TYPE_CHECKING
 
 from .config import AppConfig
-from .protocol import UdpMicPacket, UdpMousePacket, parse_udp_packet
+from .protocol import (
+    UdpMicPacket,
+    UdpMousePacket,
+    UdpSpeakerRegisterPacket,
+    parse_udp_packet,
+)
 from .win_input import WindowsInputController
 
 if TYPE_CHECKING:
+    from .audio_stream import SystemAudioStreamer
     from .virtual_mic import VirtualMicEngine
 
 logger = logging.getLogger(__name__)
@@ -21,16 +27,18 @@ class VibeUdpProtocol(asyncio.DatagramProtocol):
         cfg: AppConfig,
         controller: WindowsInputController,
         virtual_mic: VirtualMicEngine | None = None,
+        speaker_streamer: SystemAudioStreamer | None = None,
     ) -> None:
         self.cfg = cfg
         self.controller = controller
         self.virtual_mic = virtual_mic
+        self.speaker_streamer = speaker_streamer
         self.transport: asyncio.DatagramTransport | None = None
         self._hostname = socket.gethostname()
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
-        logger.info("UDP 高频触控与无线麦克风通道已启动，监听端口 %d", self.cfg.server.udp_port)
+        logger.info("UDP 高频触控与无线音频通道已启动，监听端口 %d", self.cfg.server.udp_port)
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         parsed = parse_udp_packet(data)
@@ -41,6 +49,13 @@ class VibeUdpProtocol(asyncio.DatagramProtocol):
             if self.transport is not None:
                 reply = f"VIBEREMOTE|{self.cfg.server.ws_port}|{self.cfg.server.udp_port}|{self._hostname}"
                 self.transport.sendto(reply.encode("utf-8"), addr)
+            return
+
+        if isinstance(parsed, UdpSpeakerRegisterPacket):
+            if parsed.token != self.cfg.server.token:
+                return
+            if self.speaker_streamer is not None and self.speaker_streamer.is_active:
+                self.speaker_streamer.update_udp_target(addr)
             return
 
         if isinstance(parsed, UdpMicPacket):
@@ -72,10 +87,16 @@ async def start_udp_server(
     cfg: AppConfig,
     controller: WindowsInputController,
     virtual_mic: VirtualMicEngine | None = None,
+    speaker_streamer: SystemAudioStreamer | None = None,
 ) -> asyncio.DatagramTransport:
     loop = asyncio.get_running_loop()
     transport, _ = await loop.create_datagram_endpoint(
-        lambda: VibeUdpProtocol(cfg, controller, virtual_mic=virtual_mic),
+        lambda: VibeUdpProtocol(
+            cfg,
+            controller,
+            virtual_mic=virtual_mic,
+            speaker_streamer=speaker_streamer,
+        ),
         local_addr=(cfg.server.host, cfg.server.udp_port),
         allow_broadcast=True,
     )

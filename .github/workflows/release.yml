@@ -95,6 +95,8 @@ jobs:
             --collect-all cryptography `
             --collect-all sounddevice `
             --collect-all _sounddevice_data `
+            --collect-all pyaudiowpatch `
+            --hidden-import _portaudiowpatch `
             --hidden-import pystray._win32 `
             --hidden-import uvicorn.logging `
             --hidden-import uvicorn.loops.auto `
