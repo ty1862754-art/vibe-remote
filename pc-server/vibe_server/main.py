@@ -483,7 +483,11 @@ a {{ color:#60a5fa; }}
                     if audio_active:
                         audio_buf.extend(msg["bytes"])
                     elif mic_ws_active and vmic.is_active:
-                        vmic.push_pcm16(msg["bytes"], mic_sample_rate)
+                        vmic.push_pcm16(
+                            msg["bytes"],
+                            mic_sample_rate,
+                            source_ip=client_host if client_host != "unknown" else None,
+                        )
                     continue
 
                 raw_text = msg.get("text")
@@ -558,6 +562,7 @@ a {{ color:#60a5fa; }}
                         device_name=dev_name,
                         transport=transport,
                         owner_client_id=client_id,
+                        owner_ip=client_host if client_host != "unknown" else None,
                     )
                     mic_ws_active = bool(ok and transport == "ws")
                     st = vmic.get_status(include_devices=True)

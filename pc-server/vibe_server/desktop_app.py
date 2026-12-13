@@ -774,9 +774,11 @@ class VibeRemoteDesktopApp:
         st = self.virtual_mic.get_status(include_devices=False)
         names = [d.name for d in devices] if devices else ["（未找到音频输出设备）"]
         self.mic_device_menu.configure(values=names)
-        current_name = st.get("device_name") or names[0]
-        if current_name in names:
+        current_name = st.get("device_name") or ""
+        if current_name and current_name in names:
             self.mic_device_var.set(current_name)
+        elif not current_name:
+            self.mic_device_var.set("（未检测到虚拟声卡，请安装 VB-Cable 或手动选择）")
         else:
             self.mic_device_var.set(names[0])
 

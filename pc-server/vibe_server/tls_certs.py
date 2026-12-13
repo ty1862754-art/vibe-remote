@@ -24,6 +24,24 @@ class TlsBundle:
     server_key_path: Path
 
 
+def _as_dns_label(hostname: str) -> str | None:
+    """cryptography only accepts ASCII/A-label DNSName values.
+
+    Non-ASCII hostnames (such as Chinese Windows computer names like "天选2") cause
+    x509.DNSName() to raise ValueError and break HTTPS leaf certificate generation.
+    Convert to punycode when possible, or skip otherwise.
+    """
+    value = (hostname or "").strip()
+    if not value or value.lower() == "localhost":
+        return None
+    if value.isascii():
+        return value
+    try:
+        return value.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return None
+
+
 def _collect_local_ips(primary_ip: str) -> list[str]:
     ips: list[str] = []
     for candidate in (primary_ip, "127.0.0.1"):
@@ -34,7 +52,7 @@ def _collect_local_ips(primary_ip: str) -> list[str]:
             addr = info[4][0]
             if addr and addr not in ips:
                 ips.append(addr)
-    except OSError:
+    except (OSError, UnicodeError):
         pass
     return ips
 
@@ -116,9 +134,13 @@ def _generate_server_leaf(
     primary_cn = ips[0] if ips else "localhost"
 
     san_entries: list[x509.GeneralName] = [x509.DNSName("localhost")]
-    if hostname and hostname.lower() != "localhost":
-        san_entries.append(x509.DNSName(hostname))
-        san_entries.append(x509.DNSName(f"{hostname}.local"))
+    dns_host = _as_dns_label(hostname)
+    if dns_host:
+        try:
+            san_entries.append(x509.DNSName(dns_host))
+            san_entries.append(x509.DNSName(f"{dns_host}.local"))
+        except ValueError:
+            pass
     for ip_str in ips:
         try:
             san_entries.append(x509.IPAddress(ipaddress.ip_address(ip_str)))

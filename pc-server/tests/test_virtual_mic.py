@@ -9,6 +9,7 @@ from vibe_server.protocol import UdpMicPacket, encode_udp_mic_packet, parse_udp_
 from vibe_server.virtual_mic import (
     AudioOutputDevice,
     JitterBuffer,
+    StreamingResampler,
     VirtualMicEngine,
     find_preferred_device,
     is_virtual_cable_name,
@@ -38,6 +39,9 @@ def test_udp_mic_packet_roundtrip_and_validation() -> None:
 def test_virtual_cable_detection_and_priority() -> None:
     assert is_virtual_cable_name("CABLE Input (VB-Audio Virtual Cable)") is True
     assert is_virtual_cable_name("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)") is True
+    assert is_virtual_cable_name("扬声器 (UU远程虚拟音频设备)") is True
+    assert is_virtual_cable_name("Steam Streaming Speakers") is True
+    assert is_virtual_cable_name("iVCam Audio") is True
     assert is_virtual_cable_name("Speaker (Realtek(R) Audio)") is False
 
     devices = [
@@ -52,6 +56,32 @@ def test_virtual_cable_detection_and_priority() -> None:
     assert explicit is not None
     assert explicit.id == 0
 
+    # Must NOT fall back to real speaker when no virtual cable exists
+    speakers_only = [AudioOutputDevice(0, "Speaker (Realtek(R) Audio)", "Windows WASAPI", 48000, 2, False)]
+    assert find_preferred_device(speakers_only) is None
+
+
+def test_chinese_hostname_tls_cert_generation(tmp_path, monkeypatch) -> None:
+    import socket
+
+    from cryptography import x509
+
+    from vibe_server.tls_certs import _as_dns_label, ensure_tls_bundle
+
+    expected_punycode = "天选2".encode("idna").decode("ascii")
+    assert _as_dns_label("天选2") == expected_punycode
+    assert _as_dns_label("localhost") is None
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "天选2")
+    bundle = ensure_tls_bundle("192.168.1.99", certs_dir=tmp_path)
+    assert bundle.server_cert_path.exists()
+    leaf = x509.load_pem_x509_certificate(bundle.server_cert_path.read_bytes())
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    dns_names = set(san.get_values_for_type(x509.DNSName))
+    assert "localhost" in dns_names
+    assert expected_punycode in dns_names
+    assert f"{expected_punycode}.local" in dns_names
+
 
 def test_pcm16_processing_resample_gain_mute_and_gate() -> None:
     sr = 16000
@@ -63,16 +93,34 @@ def test_pcm16_processing_resample_gain_mute_and_gate() -> None:
     assert out.size == 480
     assert level > 0.4
 
-    # 2) Muted returns exact silence
-    muted_out, muted_level, _ = process_pcm16_frame(tone_i16, src_rate=16000, dst_rate=48000, muted=True)
+    # 2) Muted returns exact silence while preserving existing gate_gain_state
+    muted_out, muted_level, preserved_gate = process_pcm16_frame(
+        tone_i16, src_rate=16000, dst_rate=48000, muted=True, gate_gain_state=0.85
+    )
     assert np.all(muted_out == 0.0)
     assert muted_level == 0.0
+    assert abs(preserved_gate - 0.85) < 1e-6
 
-    # 3) High gain is soft-limited within [-1, 1]
-    loud_out, _, _ = process_pcm16_frame(tone_i16, src_rate=16000, dst_rate=16000, gain=4.0)
-    assert float(np.max(np.abs(loud_out))) <= 1.0
+    # 3) Knee soft-limiter clamps peaks <= 1.0 without squashing quiet samples in the same block
+    mixed = np.array([3276, -3276, 32767, -32767], dtype="<i2").tobytes()  # 0.1 and 1.0
+    limited, _, _ = process_pcm16_frame(mixed, src_rate=48000, dst_rate=48000, gain=2.0)
+    assert abs(float(limited[0]) - 0.2) < 1e-3  # Untouched below 0.92 knee
+    assert abs(float(limited[1]) + 0.2) < 1e-3
+    assert 0.92 < float(limited[2]) <= 1.0
+    assert -1.0 <= float(limited[3]) < -0.92
 
-    # 4) Noise gate suppresses quiet floor
+    # 4) StreamingResampler preserves continuous phase across 10ms chunk boundaries (48k -> 44.1k)
+    resampler = StreamingResampler(48000, 44100)
+    t_full = np.arange(480 * 5, dtype=np.float32) / 48000.0
+    sine_48k = (0.5 * np.sin(2 * np.pi * 440.0 * t_full)).astype(np.float32)
+    chunks_44k = [resampler.process(sine_48k[i : i + 480]) for i in range(0, sine_48k.size, 480)]
+    joined = np.concatenate(chunks_44k)
+    assert 2190 <= joined.size <= 2210
+    # Max sample-to-sample step of a 440Hz sine @ 44.1kHz is ~0.0314; phase jumps would be much larger
+    max_diff = float(np.max(np.abs(np.diff(joined))))
+    assert max_diff < 0.04
+
+    # 5) Noise gate suppresses quiet floor
     quiet_i16 = np.full(480, 10, dtype="<i2").tobytes()
     gated, _, next_gate = process_pcm16_frame(
         quiet_i16,
@@ -116,6 +164,15 @@ def test_jitter_buffer_priming_ordering_and_drift_trim() -> None:
     assert jb.overflow_trims > 0
     assert jb.buffered_ms <= 145.0
 
+    # Drain until underrun, then verify next single frame plays immediately (no 40ms re-prime silence)
+    while jb.buffered_ms > 0:
+        jb.pop(480)
+    jb.pop(480)  # triggers underrun
+    assert jb.underruns >= 1
+    jb.push(frame, seq=40)
+    resumed = jb.pop(480)
+    assert abs(float(resumed[0]) - 0.5) < 1e-5
+
 
 def test_virtual_mic_config_save_and_reload(tmp_path) -> None:
     cfg = AppConfig()
@@ -147,12 +204,22 @@ def test_websocket_wireless_mic_lifecycle() -> None:
             self._selected_device = self._devices[0]
             return list(self._devices)
 
-        def start(self, *, sample_rate=48000, device_name=None, transport="udp", owner_client_id=None) -> bool:
+        def start(
+            self,
+            *,
+            sample_rate=48000,
+            device_name=None,
+            transport="udp",
+            owner_client_id=None,
+            owner_ip=None,
+        ) -> bool:
             self.refresh_devices()
             self._output_samplerate = 48000
             self._incoming_samplerate = sample_rate
             self._transport = transport
             self._owner_client_id = owner_client_id
+            self._owner_ip = owner_ip
+            self._resampler = StreamingResampler(sample_rate, 48000)
             self._active = True
             self._error = None
             self._jitter.configure(sample_rate=48000, target_ms=self.cfg.jitter_buffer_ms)
@@ -208,3 +275,22 @@ def test_websocket_wireless_mic_lifecycle() -> None:
             assert msg2["active"] is False
 
         assert mock_vmic.is_active is False
+
+
+def test_owner_ip_isolation_blocks_other_device_udp_packets() -> None:
+    engine = VirtualMicEngine()
+    engine._active = True
+    engine._output_samplerate = 48000
+    engine._owner_ip = "192.168.1.101"
+    engine._resampler = StreamingResampler(48000, 48000)
+    engine._jitter.configure(sample_rate=48000, target_ms=40)
+    engine._jitter.reset()
+
+    pcm = (np.ones(480, dtype="<i2") * 6000).tobytes()
+    # Different IP is ignored
+    engine.push_pcm16(pcm, sample_rate=48000, seq=1, source_ip="192.168.1.202")
+    assert engine._jitter.packets_received == 0
+
+    # Owner IP is accepted
+    engine.push_pcm16(pcm, sample_rate=48000, seq=1, source_ip="192.168.1.101")
+    assert engine._jitter.packets_received == 1

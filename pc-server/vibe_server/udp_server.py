@@ -47,7 +47,12 @@ class VibeUdpProtocol(asyncio.DatagramProtocol):
             if parsed.token != self.cfg.server.token:
                 return
             if self.virtual_mic is not None and self.virtual_mic.is_active:
-                self.virtual_mic.push_pcm16(parsed.pcm16, parsed.sample_rate, seq=parsed.seq)
+                self.virtual_mic.push_pcm16(
+                    parsed.pcm16,
+                    parsed.sample_rate,
+                    seq=parsed.seq,
+                    source_ip=addr[0] if addr else None,
+                )
             return
 
         assert isinstance(parsed, UdpMousePacket)

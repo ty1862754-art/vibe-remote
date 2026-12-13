@@ -22,6 +22,13 @@ VIRTUAL_CABLE_KEYWORDS = (
     "voicemeeter input",
     "voicemeeter aux input",
     "virtual audio cable",
+    "virtual audio device",
+    "steam streaming",
+    "streaming audio",
+    "ivcam",
+    "虚拟音频",
+    "虚拟声卡",
+    "虚拟麦克风",
 )
 
 HOSTAPI_PRIORITY = {
@@ -80,6 +87,10 @@ def _virtual_cable_rank(name: str) -> int:
         return 2
     if "virtual audio" in low:
         return 3
+    if "steam streaming" in low or "ivcam" in low or "streaming audio" in low:
+        return 4
+    if "虚拟音频" in low or "虚拟声卡" in low or "虚拟麦克风" in low:
+        return 5
     return 10
 
 
@@ -167,7 +178,7 @@ def find_preferred_device(
     for dev in devices:
         if dev.is_virtual_cable:
             return dev
-    return devices[0]
+    return None
 
 
 def resample_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -180,6 +191,51 @@ def resample_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.nda
     x_old = np.linspace(0.0, 1.0, num=samples.size, endpoint=False, dtype=np.float32)
     x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False, dtype=np.float32)
     return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+class StreamingResampler:
+    """Stateful linear resampler preserving fractional phase across consecutive audio chunks."""
+
+    def __init__(self, src_rate: int, dst_rate: int) -> None:
+        self.reset(src_rate, dst_rate)
+
+    def reset(self, src_rate: int | None = None, dst_rate: int | None = None) -> None:
+        if src_rate:
+            self.src_rate = max(1, int(src_rate))
+        if dst_rate:
+            self.dst_rate = max(1, int(dst_rate))
+        self._step = self.src_rate / float(self.dst_rate)
+        self._buf = np.zeros(0, dtype=np.float32)
+        self._pos = 0.0
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        if self.src_rate == self.dst_rate or samples.size == 0:
+            return samples
+        self._buf = (
+            np.concatenate((self._buf, samples))
+            if self._buf.size
+            else samples.astype(np.float32, copy=True)
+        )
+        n = self._buf.size
+        if n < 2:
+            return np.zeros(0, dtype=np.float32)
+
+        last = n - 1  # Need buf[i + 1] for linear interpolation
+        count = int(np.floor((last - self._pos) / self._step)) + 1 if self._pos <= last else 0
+        if count <= 0:
+            return np.zeros(0, dtype=np.float32)
+
+        idx = self._pos + np.arange(count, dtype=np.float64) * self._step
+        i0 = idx.astype(np.int64)
+        frac = (idx - i0).astype(np.float32)
+        out = self._buf[i0] * (1.0 - frac) + self._buf[i0 + 1] * frac
+        self._pos += count * self._step
+
+        keep = int(np.floor(self._pos))
+        if keep > 0:
+            self._buf = self._buf[keep:]
+            self._pos -= keep
+        return out.astype(np.float32)
 
 
 def compute_level_normalized(samples: np.ndarray) -> float:
@@ -203,6 +259,7 @@ def process_pcm16_frame(
     noise_gate_enabled: bool = False,
     noise_gate_db: float = -45.0,
     gate_gain_state: float = 1.0,
+    resampler: StreamingResampler | None = None,
 ) -> tuple[np.ndarray, float, float]:
     """
     Convert PCM16 little-endian bytes to float32 mono samples at dst_rate with gain,
@@ -215,18 +272,29 @@ def process_pcm16_frame(
 
     samples = np.frombuffer(pcm16_bytes[:usable_len], dtype="<i2").astype(np.float32) / 32768.0
     if src_rate != dst_rate:
-        samples = resample_linear(samples, src_rate, dst_rate)
+        if resampler is not None:
+            if resampler.src_rate != src_rate or resampler.dst_rate != dst_rate:
+                resampler.reset(src_rate, dst_rate)
+            samples = resampler.process(samples)
+        else:
+            samples = resample_linear(samples, src_rate, dst_rate)
+        if samples.size == 0:
+            return np.zeros(0, dtype=np.float32), 0.0, gate_gain_state
 
     if muted:
-        return np.zeros(samples.size, dtype=np.float32), 0.0, 0.0
+        return np.zeros(samples.size, dtype=np.float32), 0.0, gate_gain_state
 
-    # Apply software gain with gentle soft-limiter above 0.9 to prevent harsh clipping
+    # Apply software gain with per-sample knee soft-limiter above 0.92 (leaves normal levels untouched)
     clamped_gain = max(0.0, min(4.0, float(gain)))
     if clamped_gain != 1.0:
         samples = samples * clamped_gain
-    peak = float(np.max(np.abs(samples))) if samples.size > 0 else 0.0
-    if peak > 0.92:
-        samples = np.tanh(samples).astype(np.float32)
+    if samples.size > 0:
+        over = np.abs(samples) > 0.92
+        if over.any():
+            mag = np.abs(samples[over])
+            samples[over] = np.sign(samples[over]) * (
+                0.92 + 0.08 * np.tanh((mag - 0.92) / 0.08)
+            )
 
     rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float32)))) if samples.size > 0 else 0.0
     db = 20.0 * math.log10(max(rms, 1e-7))
@@ -345,7 +413,6 @@ class JitterBuffer:
                     filled += take
                     self._buffered_samples -= chunk.size
                 self._buffered_samples = 0
-                self._primed = False
                 self.underruns += 1
                 if filled > 0:
                     fade_len = min(filled, 64)
@@ -382,15 +449,18 @@ class VirtualMicEngine:
     def __init__(self, cfg: VirtualMicConfig | None = None) -> None:
         self.cfg = cfg or VirtualMicConfig()
         self._lock = threading.RLock()
+        self._dsp_lock = threading.Lock()
         self._stream = None
         self._active = False
         self._muted = False
         self._transport = "udp"
         self._owner_client_id: int | None = None
+        self._owner_ip: str | None = None
 
         self._output_samplerate = self.cfg.sample_rate
         self._output_channels = 2
         self._incoming_samplerate = self.cfg.sample_rate
+        self._resampler: StreamingResampler | None = None
         self._selected_device: AudioOutputDevice | None = None
         self._devices: list[AudioOutputDevice] = []
         self._error: str | None = None
@@ -430,6 +500,7 @@ class VirtualMicEngine:
             was_active = self._active
             incoming_sr = self._incoming_samplerate
             owner = self._owner_client_id
+            owner_ip = self._owner_ip
             transport = self._transport
         if was_active:
             self.stop()
@@ -438,6 +509,7 @@ class VirtualMicEngine:
                 device_name=device_name,
                 transport=transport,
                 owner_client_id=owner,
+                owner_ip=owner_ip,
             )
         return chosen is not None
 
@@ -470,6 +542,7 @@ class VirtualMicEngine:
         device_name: str | None = None,
         transport: str = "udp",
         owner_client_id: int | None = None,
+        owner_ip: str | None = None,
     ) -> bool:
         with self._lock:
             if device_name is not None and device_name.strip():
@@ -481,10 +554,11 @@ class VirtualMicEngine:
             self._incoming_samplerate = max(8000, int(sample_rate or 48000))
             self._transport = transport if transport in ("udp", "ws") else "udp"
             self._owner_client_id = owner_client_id
+            self._owner_ip = owner_ip.strip() if owner_ip else None
             self._error = None
 
             if chosen is None:
-                self._error = "未找到可用的 Windows 音频输出设备（建议安装 VB-Cable）"
+                self._error = "未检测到虚拟声卡（请安装 VB-Cable，或在电脑端「无线麦克风」页手动选择输出设备）"
                 self._active = False
                 return False
 
@@ -526,6 +600,7 @@ class VirtualMicEngine:
                 try:
                     self._output_samplerate = sr
                     self._output_channels = ch
+                    self._resampler = StreamingResampler(self._incoming_samplerate, sr)
                     self._jitter.configure(sample_rate=sr, target_ms=self.cfg.jitter_buffer_ms)
                     stream = sd.OutputStream(
                         device=dev_id,
@@ -564,6 +639,8 @@ class VirtualMicEngine:
             self._close_stream_locked()
             self._active = False
             self._owner_client_id = None
+            self._owner_ip = None
+            self._resampler = None
             self._level = 0.0
             self._jitter.reset()
 
@@ -578,10 +655,19 @@ class VirtualMicEngine:
             except Exception:
                 pass
             self._stream = None
+        self._resampler = None
 
-    def push_pcm16(self, pcm16_bytes: bytes, sample_rate: int = 48000, seq: int | None = None) -> None:
+    def push_pcm16(
+        self,
+        pcm16_bytes: bytes,
+        sample_rate: int = 48000,
+        seq: int | None = None,
+        source_ip: str | None = None,
+    ) -> None:
         with self._lock:
             if not self._active:
+                return
+            if self._owner_ip and source_ip and source_ip != self._owner_ip:
                 return
             dst_rate = self._output_samplerate
             muted = self._muted
@@ -589,17 +675,20 @@ class VirtualMicEngine:
             ng_enabled = self.cfg.noise_gate_enabled
             ng_db = self.cfg.noise_gate_db
             gate_state = self._gate_state
+            resampler = self._resampler
 
-        samples, level, next_gate = process_pcm16_frame(
-            pcm16_bytes,
-            src_rate=sample_rate or 48000,
-            dst_rate=dst_rate,
-            muted=muted,
-            gain=gain,
-            noise_gate_enabled=ng_enabled,
-            noise_gate_db=ng_db,
-            gate_gain_state=gate_state,
-        )
+        with self._dsp_lock:
+            samples, level, next_gate = process_pcm16_frame(
+                pcm16_bytes,
+                src_rate=sample_rate or 48000,
+                dst_rate=dst_rate,
+                muted=muted,
+                gain=gain,
+                noise_gate_enabled=ng_enabled,
+                noise_gate_db=ng_db,
+                gate_gain_state=gate_state,
+                resampler=resampler,
+            )
         if samples.size == 0:
             return
 
