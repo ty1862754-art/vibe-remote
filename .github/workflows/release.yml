@@ -93,6 +93,8 @@ jobs:
             --collect-all PIL `
             --collect-all customtkinter `
             --collect-all cryptography `
+            --collect-all sounddevice `
+            --collect-all _sounddevice_data `
             --hidden-import pystray._win32 `
             --hidden-import uvicorn.logging `
             --hidden-import uvicorn.loops.auto `
