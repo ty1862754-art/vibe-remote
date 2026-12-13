@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__
 from .asr_engine import SenseVoiceAsrEngine
-from .audio_stream import SystemAudioStreamer
+from .audio_stream import SystemAudioStreamer, devices_share_same_endpoint
 from .config import AppConfig, get_lan_ip, load_config
 from .overlay import StatusOverlay
 from .state_hub import ServerStateHub
@@ -485,6 +485,7 @@ a {{ color:#60a5fa; }}
                             "level": st["level"],
                             "packets_sent": st["packets_sent"],
                             "muted": st["muted"],
+                            "no_signal_warning": st["no_signal_warning"],
                         }
                     )
             except asyncio.CancelledError:
@@ -657,6 +658,23 @@ a {{ color:#60a5fa; }}
                     if "jitter_buffer_ms" in data:
                         vmic.set_jitter_buffer_ms(int(data["jitter_buffer_ms"]))
                     dev_name = str(data.get("device_name", "")).strip() or None
+                    # Interlock: prevent virtual mic from writing into the exact endpoint speaker is capturing
+                    if speaker.is_active:
+                        spk_dev_name = speaker.get_status(include_devices=False).get("device_name", "")
+                        cand_mic = dev_name or vmic.get_status(include_devices=False).get("device_name", "")
+                        if spk_dev_name and cand_mic and devices_share_same_endpoint(cand_mic, spk_dev_name):
+                            err_msg = (
+                                f"冲突拦截：麦克风输出「{cand_mic}」与无线音响回采声源「{spk_dev_name}」为同一设备，"
+                                "同时开启会产生自采自播回声/啸叫。请切换不同设备或安装第二条虚拟声卡。"
+                            )
+                            show_overlay("error", f"⚠ {err_msg}", auto_hide_ms=3500)
+                            if state_hub is not None:
+                                state_hub.push_log(f"⚠ {err_msg}")
+                            st_err = vmic.get_status(include_devices=True)
+                            st_err["error"] = err_msg
+                            await ws.send_json({"type": "mic_status", **st_err})
+                            continue
+
                     ok = await asyncio.to_thread(
                         vmic.start,
                         sample_rate=mic_sample_rate,
@@ -721,6 +739,11 @@ a {{ color:#60a5fa; }}
                         if (spk_transport == "udp" and client_host != "unknown" and 1 <= spk_udp_port <= 65535)
                         else None
                     )
+                    exclude_mic_dev = (
+                        str(vmic.get_status(include_devices=False).get("device_name", ""))
+                        if vmic.is_active
+                        else ""
+                    )
                     ok = await asyncio.to_thread(
                         speaker.start,
                         device_name=spk_dev,
@@ -730,6 +753,7 @@ a {{ color:#60a5fa; }}
                         owner_ip=client_host if client_host != "unknown" else None,
                         udp_target=udp_target,
                         ws_sender=enqueue_speaker_ws_packet if spk_transport == "ws" else None,
+                        exclude_device_name=exclude_mic_dev,
                     )
                     st = speaker.get_status(include_devices=True)
                     if ok:
@@ -759,8 +783,19 @@ a {{ color:#60a5fa; }}
                         speaker.set_volume(float(data["volume"]))
                     if "channels" in data:
                         speaker.set_channels(int(data["channels"]))
+                    if "auto_switch_default_output" in data:
+                        speaker.set_auto_switch_default_output(bool(data["auto_switch_default_output"]))
                     if "device_name" in data:
-                        await asyncio.to_thread(speaker.select_device, str(data["device_name"]))
+                        new_spk_dev = str(data["device_name"])
+                        if vmic.is_active and devices_share_same_endpoint(
+                            str(vmic.get_status(include_devices=False).get("device_name", "")),
+                            new_spk_dev,
+                        ):
+                            st_err = speaker.get_status(include_devices=True)
+                            st_err["error"] = "冲突拦截：不能切换到与正在运行的麦克风相同的虚拟声卡"
+                            await ws.send_json({"type": "speaker_status", **st_err})
+                            continue
+                        await asyncio.to_thread(speaker.select_device, new_spk_dev)
                     await push_speaker_status(include_devices="device_name" in data)
                 elif msg_type == "speaker_devices":
                     await asyncio.to_thread(speaker.refresh_devices)

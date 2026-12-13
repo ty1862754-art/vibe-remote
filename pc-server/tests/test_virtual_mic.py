@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from vibe_server.audio_stream import (
     LoopbackDevice,
     SystemAudioStreamer,
+    devices_share_same_endpoint,
     find_preferred_loopback_device,
     process_loopback_pcm16,
 )
@@ -340,20 +341,44 @@ def test_speaker_packet_sreg_and_loopback_processing() -> None:
     assert np.all(np.frombuffer(sil_bytes, dtype="<i2") == 0)
     assert sil_lvl == 0.0
 
-    # Preferred loopback device chooses default output first
+    # Preferred loopback device chooses default output first and excludes active mic endpoint
     devs = [
         LoopbackDevice(1, "HDMI [Loopback]", 48000, 2, is_default=False),
         LoopbackDevice(2, "Speaker (Realtek) [Loopback]", 48000, 2, is_default=True),
     ]
     assert find_preferred_loopback_device(devs) == devs[1]
     assert find_preferred_loopback_device(devs, saved_name="HDMI") == devs[0]
+    assert find_preferred_loopback_device(devs, exclude_device_name="Speaker (Realtek)") == devs[0]
+    assert devices_share_same_endpoint("CABLE Input (VB-Audio Virtual Cable)", "CABLE Input (VB-Audio Virtual Cable) [Loopback]") is True
+    assert devices_share_same_endpoint("CABLE Input (VB-Audio Virtual Cable)", "Speaker (Realtek) [Loopback]") is False
+
+    # 192kHz stereo loopback is cleanly downsampled to 48kHz via per-channel StreamingResampler
+    resamplers = [StreamingResampler(192000, 48000), StreamingResampler(192000, 48000)]
+    t_192 = np.arange(960, dtype=np.float32) / 192000.0
+    sine_192 = (0.4 * np.sin(2 * np.pi * 440.0 * t_192) * 32767.0).astype("<i2")
+    stereo_192 = np.column_stack((sine_192, sine_192)).tobytes()
+    out_48, lvl_48 = process_loopback_pcm16(
+        stereo_192,
+        in_channels=2,
+        out_channels=2,
+        src_rate=192000,
+        dst_rate=48000,
+        resamplers=resamplers,
+    )
+    arr_48 = np.frombuffer(out_48, dtype="<i2").reshape(-1, 2)
+    assert 238 <= arr_48.shape[0] <= 241
+    assert lvl_48 > 0.5
 
 
 def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
     cfg = AppConfig(
         server=ServerConfig(token="445566", enable_overlay=False, enable_tray=False),
         wireless_speaker=WirelessSpeakerConfig(
-            enabled=True, device_name="Speaker [Loopback]", volume=1.25, channels=2
+            enabled=True,
+            device_name="Speaker [Loopback]",
+            volume=1.25,
+            channels=2,
+            auto_switch_default_output=False,
         ),
     )
     path = tmp_path / "config.toml"
@@ -362,9 +387,10 @@ def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
     assert reloaded.wireless_speaker.device_name == "Speaker [Loopback]"
     assert abs(reloaded.wireless_speaker.volume - 1.25) < 1e-5
     assert reloaded.wireless_speaker.channels == 2
+    assert reloaded.wireless_speaker.auto_switch_default_output is False
 
     class _MockSpeakerStreamer(SystemAudioStreamer):
-        def refresh_devices(self):
+        def refresh_devices(self, exclude_device_name: str = ""):
             self._devices = [LoopbackDevice(10, "Speaker (Realtek) [Loopback]", 48000, 2, is_default=True)]
             self._selected_device = self._devices[0]
             return list(self._devices)
@@ -379,15 +405,24 @@ def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
             owner_ip=None,
             udp_target=None,
             ws_sender=None,
+            exclude_device_name="",
         ) -> bool:
-            self.refresh_devices()
+            self.refresh_devices(exclude_device_name=exclude_device_name)
+            if exclude_device_name and self._selected_device and devices_share_same_endpoint(
+                exclude_device_name, self._selected_device.name
+            ):
+                self._error = "冲突拦截"
+                self._active = False
+                return False
             if channels is not None:
                 self._out_channels = 2 if int(channels) >= 2 else 1
             self._transport = transport
             self._owner_client_id = owner_client_id
-            self._owner_ip = owner_ip
             self._udp_target = udp_target
             self._ws_sender = ws_sender
+            self._capture_samplerate = 48000
+            self._output_samplerate = 48000
+            self._resamplers = [StreamingResampler(48000, 48000) for _ in range(self._out_channels)]
             self._active = True
             self._error = None
             return True
@@ -427,3 +462,61 @@ def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
             assert msg["active"] is False
 
         assert mock_spk.is_active is False
+
+
+def test_speaker_silence_suppression_udp_target_update_and_interlock() -> None:
+    sent_packets: list[bytes] = []
+    streamer = SystemAudioStreamer()
+    streamer._active = True
+    streamer._transport = "ws"
+    streamer._capture_channels = 2
+    streamer._out_channels = 2
+    streamer._capture_samplerate = 48000
+    streamer._output_samplerate = 48000
+    streamer._resamplers = [StreamingResampler(48000, 48000), StreamingResampler(48000, 48000)]
+    streamer._ws_sender = sent_packets.append
+
+    # 30 consecutive silent 5ms blocks should throttle heavily after SILENCE_ENTER_BLOCKS
+    zero_block = np.zeros((240, 2), dtype="<i2").tobytes()
+    for _ in range(30):
+        streamer._handle_captured_block(zero_block)
+    assert len(sent_packets) <= 14  # 12 initial blocks + at most 1 keepalive
+
+    # Non-silent block immediately resumes full-rate output
+    before = len(sent_packets)
+    loud_block = (np.ones((240, 2), dtype="<i2") * 12000).tobytes()
+    streamer._handle_captured_block(loud_block)
+    assert len(sent_packets) == before + 1
+
+    # update_udp_target allows phone IP change cleanly
+    streamer._transport = "udp"
+    streamer._udp_target = ("192.168.1.10", 50000)
+    streamer.update_udp_target(("192.168.1.99", 51234))
+    assert streamer._udp_target == ("192.168.1.99", 51234)
+
+    # Interlock rejects mic_start when speaker is capturing the exact same endpoint
+    class _ConflictMic(VirtualMicEngine):
+        def refresh_devices(self):
+            self._devices = [AudioOutputDevice(1, "CABLE Input (VB-Audio Virtual Cable)", "Windows WASAPI", 48000, 2, True)]
+            self._selected_device = self._devices[0]
+            return list(self._devices)
+
+    class _ConflictSpk(SystemAudioStreamer):
+        def refresh_devices(self, exclude_device_name: str = ""):
+            self._devices = [LoopbackDevice(2, "CABLE Input (VB-Audio Virtual Cable) [Loopback]", 48000, 2, is_default=True)]
+            self._selected_device = self._devices[0]
+            return list(self._devices)
+
+    cfg = AppConfig(server=ServerConfig(token="998877", enable_overlay=False, enable_tray=False))
+    c_mic = _ConflictMic(cfg.virtual_mic)
+    c_spk = _ConflictSpk(cfg.wireless_speaker)
+    c_spk._active = True
+    app = create_app(cfg, skip_asr_load=True, start_udp=False, virtual_mic=c_mic, speaker_streamer=c_spk)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws?token=998877") as ws:
+            _ = ws.receive_json()  # hello
+            ws.send_json({"type": "mic_start", "sample_rate": 48000, "transport": "udp"})
+            resp = ws.receive_json()
+            assert resp["type"] == "mic_status"
+            assert resp["active"] is False
+            assert "冲突拦截" in (resp.get("error") or "")

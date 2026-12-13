@@ -84,6 +84,8 @@ data class WirelessSpeakerStatus(
     val volume: Float = 1.0f,
     val remoteLevel: Float = 0f,
     val packetsSent: Int = 0,
+    val noSignalWarning: Boolean = false,
+    val switchedDefaultOutput: Boolean = false,
     val error: String? = null,
     val devices: List<WirelessSpeakerDevice> = emptyList(),
 )
@@ -305,6 +307,7 @@ class RemoteClient(
                         remoteLevel = obj.optDouble("level", prev.remoteLevel.toDouble()).toFloat(),
                         packetsSent = obj.optInt("packets_sent", prev.packetsSent),
                         muted = obj.optBoolean("muted", prev.muted),
+                        noSignalWarning = obj.optBoolean("no_signal_warning", prev.noSignalWarning),
                     )
                 )
             }
@@ -481,6 +484,8 @@ class RemoteClient(
             volume = obj.optDouble("volume", fallback.volume.toDouble()).toFloat(),
             remoteLevel = obj.optDouble("level", fallback.remoteLevel.toDouble()).toFloat(),
             packetsSent = obj.optInt("packets_sent", fallback.packetsSent),
+            noSignalWarning = obj.optBoolean("no_signal_warning", fallback.noSignalWarning),
+            switchedDefaultOutput = obj.optBoolean("switched_default_output", fallback.switchedDefaultOutput),
             error = err,
             devices = devices,
         )

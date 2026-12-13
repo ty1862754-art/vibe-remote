@@ -887,6 +887,17 @@ class VibeRemoteDesktopApp:
         self.spk_vol_slider.set(self.cfg.wireless_speaker.volume)
         self.spk_vol_slider.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
+        spk_auto_row = ctk.CTkFrame(spk_card, fg_color="transparent")
+        spk_auto_row.pack(fill="x", padx=16, pady=(0, 12))
+        self.spk_auto_switch_var = tk.BooleanVar(value=self.cfg.wireless_speaker.auto_switch_default_output)
+        ctk.CTkSwitch(
+            spk_auto_row,
+            text="开启无线音响时自动切换电脑默认播放设备（停止时自动还原）",
+            variable=self.spk_auto_switch_var,
+            font=("Microsoft YaHei UI", 12),
+            command=self._on_toggle_speaker_auto_switch,
+        ).pack(side="left")
+
         self._refresh_mic_devices()
         self._refresh_speaker_devices()
 
@@ -1036,6 +1047,11 @@ class VibeRemoteDesktopApp:
         self.spk_vol_lbl.configure(text=f"发送音量：{v:.2f}x")
         self.speaker_streamer.set_volume(v)
 
+    def _on_toggle_speaker_auto_switch(self) -> None:
+        enabled = bool(self.spk_auto_switch_var.get())
+        self.speaker_streamer.set_auto_switch_default_output(enabled)
+        self._append_log("已开启音响自动切换系统默认输出" if enabled else "已关闭音响自动切换系统默认输出")
+
     def _apply_speaker_status_ui(self, st: dict) -> None:
         active = bool(st.get("active", False))
         muted = bool(st.get("muted", False))
@@ -1045,6 +1061,8 @@ class VibeRemoteDesktopApp:
         ch = int(st.get("channels", 2))
         sent = int(st.get("packets_sent", 0))
         transport = str(st.get("transport", "udp")).upper()
+        no_signal = bool(st.get("no_signal_warning", False))
+        switched = bool(st.get("switched_default_output", False))
 
         if self.spk_mute_var.get() != muted:
             self.spk_mute_var.set(muted)
@@ -1055,10 +1073,17 @@ class VibeRemoteDesktopApp:
             self.speaker_header_badge.configure(
                 text=" 🔊 音响 LIVE ", fg_color="#1E3A8A", text_color="#93C5FD"
             )
-            self.spk_live_lbl.configure(
-                text=f"● 正在传给手机/平板 ({transport}) <- {dev_name}",
-                text_color=ACCENT_BLUE,
-            )
+            if no_signal:
+                self.spk_live_lbl.configure(
+                    text=f"⚠ 当前声源无信号 ({dev_name}) · 请确认电脑有声音播放到此设备",
+                    text_color=ACCENT_AMBER,
+                )
+            else:
+                tag = " · 已自动切默认输出" if switched else ""
+                self.spk_live_lbl.configure(
+                    text=f"● 正在传给手机/平板 ({transport}{tag}) <- {dev_name}",
+                    text_color=ACCENT_BLUE,
+                )
         elif active and muted:
             self.spk_vu_bar.configure(progress_color=ACCENT_RED)
             self.speaker_header_badge.configure(

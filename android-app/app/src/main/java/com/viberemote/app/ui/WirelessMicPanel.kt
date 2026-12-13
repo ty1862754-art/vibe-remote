@@ -687,13 +687,18 @@ private fun AudioHeroCard(
                     vmic.packetsDropped,
                     spk.packetsSent,
                 )
-                isSpeakerStreaming -> String.format(
-                    Locale.US,
-                    "%s · 缓冲 %dms · 已收 %d 包 · 系统音量键可直接调音量",
-                    if (config.speakerChannels >= 2) "立体声" else "单声道",
-                    config.speakerBufferMs,
-                    spk.packetsSent,
-                )
+                isSpeakerStreaming -> if (spk.noSignalWarning) {
+                    "⚠ 当前电脑声源无声音信号，可点下方「切换」选择其他播放设备"
+                } else {
+                    String.format(
+                        Locale.US,
+                        "%s · 缓冲 %dms · 已收 %d 包%s",
+                        if (config.speakerChannels >= 2) "立体声" else "单声道",
+                        config.speakerBufferMs,
+                        spk.packetsSent,
+                        if (spk.switchedDefaultOutput) " · 已自动切默认输出" else " · 系统音量键调音量",
+                    )
+                }
                 isMicStreaming -> String.format(
                     Locale.US,
                     "缓冲 %.0fms · 收包 %d · 丢包 %d · 音量-键一键静音",

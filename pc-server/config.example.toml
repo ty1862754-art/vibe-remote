@@ -81,3 +81,5 @@ device_name = ""
 volume = 1.0
 # 声道数：2 = 立体声（推荐平板/音乐），1 = 单声道（更省带宽）
 channels = 2
+# 开启无线音响时自动将 Windows 默认播放设备切到所选回采设备，停止时自动还原原设备
+auto_switch_default_output = true
