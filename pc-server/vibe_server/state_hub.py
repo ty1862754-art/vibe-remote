@@ -7,12 +7,12 @@ from datetime import datetime
 
 @dataclass(frozen=True)
 class UiEvent:
-    kind: str  # "log" | "clients" | "asr" | "overlay" | "show_window" | "quit"
+    kind: str  # "log" | "clients" | "asr" | "mic" | "overlay" | "show_window" | "quit"
     payload: object = None
 
 
 class ServerStateHub:
-    """Thread-safe bridge between FastAPI/ASR background threads and the Desktop GUI main thread."""
+    """Thread-safe bridge between FastAPI/ASR/Mic background threads and the Desktop GUI main thread."""
 
     def __init__(self) -> None:
         self.events: queue.Queue[UiEvent] = queue.Queue()
@@ -32,6 +32,9 @@ class ServerStateHub:
         self.asr_state = state
         self.asr_detail = detail
         self.events.put(UiEvent("asr", (state, detail)))
+
+    def set_mic(self, status: dict) -> None:
+        self.events.put(UiEvent("mic", status))
 
     def push_overlay(self, state: str, message: str = "", auto_hide_ms: int = 0) -> None:
         self.events.put(UiEvent("overlay", (state, message, auto_hide_ms)))

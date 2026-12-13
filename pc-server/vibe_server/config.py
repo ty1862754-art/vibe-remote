@@ -88,12 +88,24 @@ class UpdateConfig:
 
 
 @dataclass
+class VirtualMicConfig:
+    enabled: bool = True
+    device_name: str = ""
+    sample_rate: int = 48000
+    jitter_buffer_ms: int = 40
+    gain: float = 1.0
+    noise_gate_enabled: bool = False
+    noise_gate_db: float = -45.0
+
+
+@dataclass
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     input: InputConfig = field(default_factory=InputConfig)
     asr: AsrConfig = field(default_factory=AsrConfig)
     llm_polish: LlmPolishConfig = field(default_factory=LlmPolishConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
+    virtual_mic: VirtualMicConfig = field(default_factory=VirtualMicConfig)
 
 
 def _load_or_create_persistent_token() -> str:
@@ -122,6 +134,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     asr_raw = raw.get("asr", {})
     llm_raw = raw.get("llm_polish", {})
     upd_raw = raw.get("update", {})
+    vmic_raw = raw.get("virtual_mic", {})
 
     hotwords = dict(DEFAULT_HOTWORDS)
     if isinstance(asr_raw.get("hotwords"), dict):
@@ -185,6 +198,15 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             github_repo=str(upd_raw.get("github_repo", "ty1862754-art/vibe-remote")).strip(),
             github_token=os.environ.get("VIBE_GITHUB_TOKEN") or str(upd_raw.get("github_token", "")).strip(),
         ),
+        virtual_mic=VirtualMicConfig(
+            enabled=bool(vmic_raw.get("enabled", True)),
+            device_name=str(vmic_raw.get("device_name", "")).strip(),
+            sample_rate=int(vmic_raw.get("sample_rate", 48000)),
+            jitter_buffer_ms=int(vmic_raw.get("jitter_buffer_ms", 40)),
+            gain=float(vmic_raw.get("gain", 1.0)),
+            noise_gate_enabled=bool(vmic_raw.get("noise_gate_enabled", False)),
+            noise_gate_db=float(vmic_raw.get("noise_gate_db", -45.0)),
+        ),
     )
     return cfg
 
@@ -241,6 +263,15 @@ def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
         f"model = {_toml_str(cfg.llm_polish.model)}",
         f"timeout_seconds = {cfg.llm_polish.timeout_seconds}",
         f"system_prompt = {_toml_str(cfg.llm_polish.system_prompt)}",
+        "",
+        "[virtual_mic]",
+        f"enabled = {'true' if cfg.virtual_mic.enabled else 'false'}",
+        f"device_name = {_toml_str(cfg.virtual_mic.device_name)}",
+        f"sample_rate = {cfg.virtual_mic.sample_rate}",
+        f"jitter_buffer_ms = {cfg.virtual_mic.jitter_buffer_ms}",
+        f"gain = {cfg.virtual_mic.gain}",
+        f"noise_gate_enabled = {'true' if cfg.virtual_mic.noise_gate_enabled else 'false'}",
+        f"noise_gate_db = {cfg.virtual_mic.noise_gate_db}",
         "",
     ])
     path.write_text("\n".join(lines), encoding="utf-8")

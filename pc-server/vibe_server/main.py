@@ -28,6 +28,7 @@ from .tls_certs import TlsBundle, ensure_tls_bundle
 from .tray import SystemTrayController, set_console_visible
 from .udp_server import start_udp_server
 from .updater import check_latest_release, download_windows_update
+from .virtual_mic import VirtualMicEngine
 from .win_input import WindowsInputController, is_admin
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,7 @@ def create_app(
     state_hub: ServerStateHub | None = None,
     gui_mode: bool = False,
     tls_bundle: TlsBundle | None = None,
+    virtual_mic: VirtualMicEngine | None = None,
 ) -> FastAPI:
     app_cfg = cfg or load_config()
     controller = WindowsInputController(
@@ -102,6 +104,7 @@ def create_app(
         clipboard_restore_delay_ms=app_cfg.input.clipboard_restore_delay_ms,
     )
     asr_engine = SenseVoiceAsrEngine(app_cfg.asr, app_cfg.llm_polish)
+    vmic = virtual_mic or VirtualMicEngine(app_cfg.virtual_mic)
     standalone_overlay = StatusOverlay(enabled=app_cfg.server.enable_overlay and not gui_mode)
     active_clients = {"count": 0}
 
@@ -127,7 +130,7 @@ def create_app(
         standalone_overlay.start()
         udp_transport = None
         if start_udp:
-            udp_transport = await start_udp_server(app_cfg, controller)
+            udp_transport = await start_udp_server(app_cfg, controller, virtual_mic=vmic)
 
         async def load_asr_async() -> None:
             if state_hub is not None:
@@ -205,6 +208,7 @@ def create_app(
 
         yield
 
+        vmic.stop()
         tray.stop()
         if udp_transport is not None:
             udp_transport.close()
@@ -214,6 +218,7 @@ def create_app(
     app.state.cfg = app_cfg
     app.state.controller = controller
     app.state.asr_engine = asr_engine
+    app.state.virtual_mic = vmic
     app.state.overlay = standalone_overlay
 
     @app.get("/health")
@@ -225,6 +230,22 @@ def create_app(
                 "asr_ready": asr_engine.is_ready,
                 "asr_error": asr_engine.load_error,
                 "llm_polish_available": app_cfg.llm_polish.is_available,
+                "virtual_mic": vmic.get_status(include_devices=False),
+            }
+        )
+
+    @app.get("/mic/status")
+    async def mic_status_endpoint() -> JSONResponse:
+        return JSONResponse(vmic.get_status(include_devices=True))
+
+    @app.get("/mic/devices")
+    async def mic_devices_endpoint() -> JSONResponse:
+        devices = vmic.refresh_devices()
+        return JSONResponse(
+            {
+                "vb_cable_installed": vmic.vb_cable_installed,
+                "devices": [d.to_dict() for d in devices],
+                "status": vmic.get_status(include_devices=False),
             }
         )
 
@@ -353,9 +374,11 @@ a {{ color:#60a5fa; }}
                 "asr_engine": "sensevoice",
                 "llm_polish_enabled": app_cfg.llm_polish.is_available,
                 "udp_port": app_cfg.server.udp_port,
+                "virtual_mic": vmic.get_status(include_devices=True),
             }
         )
 
+        client_id = id(ws)
         audio_buf = bytearray()
         audio_active = False
         audio_sample_rate = 16000
@@ -363,6 +386,51 @@ a {{ color:#60a5fa; }}
         audio_polish = False
         audio_session_id = 0
         partial_task: asyncio.Task | None = None
+
+        mic_ws_active = False
+        mic_sample_rate = 48000
+        mic_telemetry_task: asyncio.Task | None = None
+
+        async def cancel_mic_telemetry() -> None:
+            nonlocal mic_telemetry_task
+            if mic_telemetry_task is not None and not mic_telemetry_task.done():
+                mic_telemetry_task.cancel()
+                try:
+                    await mic_telemetry_task
+                except asyncio.CancelledError:
+                    pass
+            mic_telemetry_task = None
+
+        async def push_mic_status(include_devices: bool = False) -> None:
+            st = vmic.get_status(include_devices=include_devices)
+            if state_hub is not None:
+                state_hub.set_mic(st)
+            await ws.send_json({"type": "mic_status", **st})
+
+        async def run_mic_telemetry_loop() -> None:
+            try:
+                while vmic.is_active:
+                    await asyncio.sleep(0.12)
+                    if not vmic.is_active:
+                        break
+                    st = vmic.get_status(include_devices=False)
+                    if state_hub is not None:
+                        state_hub.set_mic(st)
+                    await ws.send_json(
+                        {
+                            "type": "mic_telemetry",
+                            "level": st["level"],
+                            "buffer_ms": st["buffer_ms"],
+                            "packets_received": st["packets_received"],
+                            "packets_dropped": st["packets_dropped"],
+                            "underruns": st["underruns"],
+                            "muted": st["muted"],
+                        }
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("mic telemetry loop ended: %s", exc)
 
         async def cancel_partial_task() -> None:
             nonlocal partial_task
@@ -414,6 +482,8 @@ a {{ color:#60a5fa; }}
                 if msg.get("bytes") is not None:
                     if audio_active:
                         audio_buf.extend(msg["bytes"])
+                    elif mic_ws_active and vmic.is_active:
+                        vmic.push_pcm16(msg["bytes"], mic_sample_rate)
                     continue
 
                 raw_text = msg.get("text")
@@ -464,6 +534,70 @@ a {{ color:#60a5fa; }}
                                 "latency_ms": 0,
                             }
                         )
+                elif msg_type == "mic_start":
+                    await cancel_mic_telemetry()
+                    mic_sample_rate = int(data.get("sample_rate", 48000))
+                    transport = str(data.get("transport", "udp")).strip().lower()
+                    if transport not in ("udp", "ws"):
+                        transport = "udp"
+                    if "gain" in data:
+                        vmic.set_gain(float(data["gain"]))
+                    if "muted" in data:
+                        vmic.set_muted(bool(data["muted"]))
+                    if "noise_gate_enabled" in data or "noise_gate_db" in data:
+                        vmic.set_noise_gate(
+                            bool(data.get("noise_gate_enabled", app_cfg.virtual_mic.noise_gate_enabled)),
+                            float(data["noise_gate_db"]) if "noise_gate_db" in data else None,
+                        )
+                    if "jitter_buffer_ms" in data:
+                        vmic.set_jitter_buffer_ms(int(data["jitter_buffer_ms"]))
+                    dev_name = str(data.get("device_name", "")).strip() or None
+                    ok = await asyncio.to_thread(
+                        vmic.start,
+                        sample_rate=mic_sample_rate,
+                        device_name=dev_name,
+                        transport=transport,
+                        owner_client_id=client_id,
+                    )
+                    mic_ws_active = bool(ok and transport == "ws")
+                    st = vmic.get_status(include_devices=True)
+                    if ok:
+                        dev_label = st.get("device_name") or "默认输出设备"
+                        show_overlay("done", f"🎙 无线麦克风已连入: {dev_label}", auto_hide_ms=2200)
+                        if state_hub is not None:
+                            state_hub.push_log(f"🎙 无线麦克风已开启 ({transport.upper()}, {mic_sample_rate}Hz -> {dev_label})")
+                        mic_telemetry_task = asyncio.create_task(run_mic_telemetry_loop())
+                    else:
+                        err = st.get("error") or "启动无线麦克风失败"
+                        show_overlay("error", f"⚠ {err}", auto_hide_ms=3000)
+                        if state_hub is not None:
+                            state_hub.push_log(f"⚠ 无线麦克风启动失败: {err}")
+                    await push_mic_status(include_devices=True)
+                elif msg_type == "mic_stop":
+                    mic_ws_active = False
+                    await cancel_mic_telemetry()
+                    vmic.stop(only_if_owner=client_id)
+                    if state_hub is not None:
+                        state_hub.push_log("🎙 无线麦克风已关闭")
+                    await push_mic_status(include_devices=False)
+                elif msg_type == "mic_config":
+                    if "muted" in data:
+                        vmic.set_muted(bool(data["muted"]))
+                    if "gain" in data:
+                        vmic.set_gain(float(data["gain"]))
+                    if "noise_gate_enabled" in data or "noise_gate_db" in data:
+                        vmic.set_noise_gate(
+                            bool(data.get("noise_gate_enabled", app_cfg.virtual_mic.noise_gate_enabled)),
+                            float(data["noise_gate_db"]) if "noise_gate_db" in data else None,
+                        )
+                    if "jitter_buffer_ms" in data:
+                        vmic.set_jitter_buffer_ms(int(data["jitter_buffer_ms"]))
+                    if "device_name" in data:
+                        await asyncio.to_thread(vmic.select_device, str(data["device_name"]))
+                    await push_mic_status(include_devices="device_name" in data)
+                elif msg_type == "mic_devices":
+                    await asyncio.to_thread(vmic.refresh_devices)
+                    await push_mic_status(include_devices=True)
                 elif msg_type == "audio_start":
                     await cancel_partial_task()
                     audio_session_id += 1
@@ -576,7 +710,12 @@ a {{ color:#60a5fa; }}
             pass
         finally:
             audio_active = False
+            mic_ws_active = False
             await cancel_partial_task()
+            await cancel_mic_telemetry()
+            vmic.stop(only_if_owner=client_id)
+            if state_hub is not None:
+                state_hub.set_mic(vmic.get_status(include_devices=False))
             hide_overlay()
             active_clients["count"] = max(0, active_clients["count"] - 1)
             logger.info("手机客户端已断开: %s", client_host)
@@ -679,8 +818,10 @@ def cli() -> None:
         return
 
     hub = ServerStateHub()
+    vmic = VirtualMicEngine(cfg.virtual_mic)
 
     def request_gui_shutdown() -> None:
+        vmic.stop()
         for s in (*server_ref, *https_server_ref):
             s.should_exit = True
         hub.request_quit()
@@ -692,6 +833,7 @@ def cli() -> None:
         state_hub=hub,
         gui_mode=True,
         tls_bundle=tls_bundle,
+        virtual_mic=vmic,
     )
     uv_config = uvicorn.Config(
         app, host=cfg.server.host, port=cfg.server.ws_port, log_level="warning", log_config=None
@@ -711,6 +853,7 @@ def cli() -> None:
     gui = VibeRemoteDesktopApp(
         cfg=cfg,
         hub=hub,
+        virtual_mic=vmic,
         lan_ip=lan_ip,
         pair_uri=pair_uri,
         pair_url=pair_url,

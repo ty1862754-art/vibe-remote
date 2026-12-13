@@ -57,3 +57,17 @@ api_key = ""
 model = "gpt-4o-mini"
 timeout_seconds = 10.0
 system_prompt = "你是一个程序员的语音转写整理助手。请把用户的中英混合口述内容整理成简洁、准确、无口癖（去掉呃/那个/就是说等）的文本，自动修正明显读错的编程术语拼写。保留原意，不要回答问题，只输出整理后的最终文本。"
+
+[virtual_mic]
+# 无线麦克风模式：把手机/平板麦克风通过 Wi-Fi 实时路由到 Windows VB-Cable 虚拟声卡
+enabled = true
+# 留空则自动优先选择 VB-Cable (CABLE Input)，也可填写指定输出设备名称
+device_name = ""
+sample_rate = 48000
+# 抖动缓冲目标延迟（毫秒，范围 20~140，局域网良好建议 30~50ms）
+jitter_buffer_ms = 40
+# 软件增益倍率（1.0 为原始音量，最高 3.0）
+gain = 1.0
+# 可选降噪门限（过滤环境底噪/风扇声）
+noise_gate_enabled = false
+noise_gate_db = -45.0

@@ -33,6 +33,7 @@ from .tray import (
     set_autostart_enabled,
 )
 from .updater import check_latest_release, download_windows_update
+from .virtual_mic import VB_CABLE_DOWNLOAD_URL, VirtualMicEngine
 from .win_input import is_admin
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,7 @@ class VibeRemoteDesktopApp:
         *,
         cfg: AppConfig,
         hub: ServerStateHub,
+        virtual_mic: VirtualMicEngine | None = None,
         lan_ip: str,
         pair_uri: str,
         pair_url: str,
@@ -184,6 +186,7 @@ class VibeRemoteDesktopApp:
     ) -> None:
         self.cfg = cfg
         self.hub = hub
+        self.virtual_mic = virtual_mic or VirtualMicEngine(cfg.virtual_mic)
         self.lan_ip = lan_ip
         self.pair_uri = pair_uri
         self.pair_url = pair_url
@@ -294,6 +297,18 @@ class VibeRemoteDesktopApp:
         )
         self.conn_badge.pack(side="left", padx=(0, 8))
 
+        self.mic_header_badge = ctk.CTkLabel(
+            right_h,
+            text=" 🎙 麦克风待机 ",
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg_color=ELEVATED_DARK,
+            text_color=TEXT_MUTED,
+            corner_radius=10,
+            padx=8,
+            pady=4,
+        )
+        self.mic_header_badge.pack(side="left", padx=(0, 8))
+
         ctk.CTkButton(
             right_h,
             text="最小化到托盘",
@@ -317,9 +332,11 @@ class VibeRemoteDesktopApp:
         )
         tabs.pack(fill="both", expand=True, padx=16, pady=(0, 14))
         tab_home = tabs.add("控制台与扫码配对")
+        tab_mic = tabs.add("🎙 无线麦克风 (VB-Cable)")
         tab_settings = tabs.add("热词 · AI润色 · 更新配置")
 
         self._build_home_tab(tab_home)
+        self._build_mic_tab(tab_mic)
         self._build_settings_tab(tab_settings)
 
     def _build_home_tab(self, parent: ctk.CTkFrame) -> None:
@@ -524,6 +541,348 @@ class VibeRemoteDesktopApp:
         self.log_box.configure(state="disabled")
         self._append_log(f"VibeRemote v{__version__} 桌面应用已启动，等待手机扫码连接。")
 
+    def _build_mic_tab(self, parent: ctk.CTkFrame) -> None:
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, pady=(4, 0))
+
+        # 1. VB-Cable Detection & Setup Banner
+        self.vbcable_card = ctk.CTkFrame(
+            scroll, fg_color=CARD_DARK, corner_radius=14, border_width=1, border_color=BORDER_DARK
+        )
+        self.vbcable_card.pack(fill="x", pady=(0, 10))
+
+        vb_row = ctk.CTkFrame(self.vbcable_card, fg_color="transparent")
+        vb_row.pack(fill="x", padx=16, pady=(12, 6))
+
+        self.vbcable_status_lbl = ctk.CTkLabel(
+            vb_row,
+            text="正在检测 VB-Cable 虚拟声卡...",
+            font=("Microsoft YaHei UI", 13, "bold"),
+            text_color=ACCENT_AMBER,
+        )
+        self.vbcable_status_lbl.pack(side="left")
+
+        vb_btns = ctk.CTkFrame(vb_row, fg_color="transparent")
+        vb_btns.pack(side="right")
+
+        ctk.CTkButton(
+            vb_btns,
+            text="刷新音频设备",
+            width=96,
+            height=28,
+            font=("Microsoft YaHei UI", 11),
+            fg_color=ELEVATED_DARK,
+            hover_color=BORDER_DARK,
+            command=self._refresh_mic_devices,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            vb_btns,
+            text="⬇ 下载免费 VB-Cable",
+            width=136,
+            height=28,
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color="#2563EB",
+            command=lambda: webbrowser.open(VB_CABLE_DOWNLOAD_URL),
+        ).pack(side="left")
+
+        self.vbcable_hint_lbl = ctk.CTkLabel(
+            self.vbcable_card,
+            text=(
+                "使用步骤：① 安装免费 VB-Cable 并点击「刷新音频设备」→ ② 手机/平板切到「无线麦克风」并开启收音 "
+                "→ ③ 在腾讯会议 / 微信 / Discord / 游戏里把麦克风选为「CABLE Output (VB-Audio Virtual Cable)」。"
+            ),
+            font=("Microsoft YaHei UI", 11),
+            text_color=TEXT_MUTED,
+            justify="left",
+            wraplength=780,
+        )
+        self.vbcable_hint_lbl.pack(anchor="w", padx=16, pady=(0, 12))
+
+        # 2. Live Routing & Audio Meter Card
+        meter_card = ctk.CTkFrame(
+            scroll, fg_color=CARD_DARK, corner_radius=14, border_width=1, border_color=BORDER_DARK
+        )
+        meter_card.pack(fill="x", pady=(0, 10))
+
+        dev_row = ctk.CTkFrame(meter_card, fg_color="transparent")
+        dev_row.pack(fill="x", padx=16, pady=(12, 8))
+
+        ctk.CTkLabel(
+            dev_row,
+            text="路由目标输出设备：",
+            font=("Microsoft YaHei UI", 13, "bold"),
+            text_color=TEXT_PRIMARY,
+        ).pack(side="left", padx=(0, 10))
+
+        self.mic_device_var = tk.StringVar(value="（正在扫描设备）")
+        self.mic_device_menu = ctk.CTkOptionMenu(
+            dev_row,
+            variable=self.mic_device_var,
+            values=["（正在扫描设备）"],
+            fg_color=ELEVATED_DARK,
+            button_color=BORDER_DARK,
+            button_hover_color=ACCENT_BLUE,
+            dropdown_fg_color=CARD_DARK,
+            font=("Microsoft YaHei UI", 12),
+            command=self._on_select_mic_device,
+        )
+        self.mic_device_menu.pack(side="left", fill="x", expand=True)
+
+        level_hdr = ctk.CTkFrame(meter_card, fg_color="transparent")
+        level_hdr.pack(fill="x", padx=16, pady=(4, 4))
+
+        self.mic_live_lbl = ctk.CTkLabel(
+            level_hdr,
+            text="● 当前待机（请在手机/平板端开启无线麦克风）",
+            font=("Microsoft YaHei UI", 12, "bold"),
+            text_color=TEXT_MUTED,
+        )
+        self.mic_live_lbl.pack(side="left")
+
+        self.mic_stats_lbl = ctk.CTkLabel(
+            level_hdr,
+            text="缓冲: 0ms · 48000Hz · 丢包: 0",
+            font=("Consolas", 11),
+            text_color=TEXT_MUTED,
+        )
+        self.mic_stats_lbl.pack(side="right")
+
+        self.mic_vu_bar = ctk.CTkProgressBar(
+            meter_card,
+            height=14,
+            corner_radius=7,
+            fg_color=BG_DARK,
+            progress_color=ACCENT_GREEN,
+        )
+        self.mic_vu_bar.set(0.0)
+        self.mic_vu_bar.pack(fill="x", padx=16, pady=(2, 14))
+
+        # 3. Audio Controls Card (Mute / Gain / Noise Gate / Jitter Buffer)
+        ctrl_card = ctk.CTkFrame(
+            scroll, fg_color=CARD_DARK, corner_radius=14, border_width=1, border_color=BORDER_DARK
+        )
+        ctrl_card.pack(fill="x", pady=(0, 10))
+
+        top_sw = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        top_sw.pack(fill="x", padx=16, pady=(12, 8))
+
+        self.mic_mute_var = tk.BooleanVar(value=False)
+        ctk.CTkSwitch(
+            top_sw,
+            text="电脑端紧急静音",
+            variable=self.mic_mute_var,
+            font=("Microsoft YaHei UI", 12, "bold"),
+            progress_color=ACCENT_RED,
+            command=self._on_toggle_mic_mute,
+        ).pack(side="left", padx=(0, 24))
+
+        self.mic_ng_var = tk.BooleanVar(value=self.cfg.virtual_mic.noise_gate_enabled)
+        ctk.CTkSwitch(
+            top_sw,
+            text="启用降噪门限（过滤风扇/底噪）",
+            variable=self.mic_ng_var,
+            font=("Microsoft YaHei UI", 12),
+            command=self._on_mic_dsp_changed,
+        ).pack(side="left")
+
+        # Gain slider
+        gain_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        gain_row.pack(fill="x", padx=16, pady=(4, 2))
+        self.mic_gain_lbl = ctk.CTkLabel(
+            gain_row,
+            text=f"麦克风软件增益：{self.cfg.virtual_mic.gain:.2f}x",
+            font=("Microsoft YaHei UI", 12),
+            text_color=TEXT_PRIMARY,
+            width=180,
+            anchor="w",
+        )
+        self.mic_gain_lbl.pack(side="left")
+        self.mic_gain_slider = ctk.CTkSlider(
+            gain_row,
+            from_=0.2,
+            to=3.0,
+            number_of_steps=28,
+            command=self._on_mic_gain_slide,
+        )
+        self.mic_gain_slider.set(self.cfg.virtual_mic.gain)
+        self.mic_gain_slider.pack(side="left", fill="x", expand=True, padx=(10, 0))
+
+        # Noise gate threshold slider
+        ng_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        ng_row.pack(fill="x", padx=16, pady=(6, 2))
+        self.mic_ng_lbl = ctk.CTkLabel(
+            ng_row,
+            text=f"降噪门限阈值：{self.cfg.virtual_mic.noise_gate_db:.0f} dB",
+            font=("Microsoft YaHei UI", 12),
+            text_color=TEXT_PRIMARY,
+            width=180,
+            anchor="w",
+        )
+        self.mic_ng_lbl.pack(side="left")
+        self.mic_ng_slider = ctk.CTkSlider(
+            ng_row,
+            from_=-60.0,
+            to=-20.0,
+            number_of_steps=40,
+            command=self._on_mic_ng_slide,
+        )
+        self.mic_ng_slider.set(self.cfg.virtual_mic.noise_gate_db)
+        self.mic_ng_slider.pack(side="left", fill="x", expand=True, padx=(10, 0))
+
+        # Jitter buffer slider
+        buf_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        buf_row.pack(fill="x", padx=16, pady=(6, 12))
+        self.mic_buf_lbl = ctk.CTkLabel(
+            buf_row,
+            text=f"抗抖动缓冲延迟：{self.cfg.virtual_mic.jitter_buffer_ms} ms",
+            font=("Microsoft YaHei UI", 12),
+            text_color=TEXT_PRIMARY,
+            width=180,
+            anchor="w",
+        )
+        self.mic_buf_lbl.pack(side="left")
+        self.mic_buf_slider = ctk.CTkSlider(
+            buf_row,
+            from_=20,
+            to=120,
+            number_of_steps=20,
+            command=self._on_mic_buf_slide,
+        )
+        self.mic_buf_slider.set(self.cfg.virtual_mic.jitter_buffer_ms)
+        self.mic_buf_slider.pack(side="left", fill="x", expand=True, padx=(10, 0))
+
+        save_row = ctk.CTkFrame(scroll, fg_color="transparent")
+        save_row.pack(fill="x", pady=(2, 8))
+        ctk.CTkButton(
+            save_row,
+            text="保存麦克风配置",
+            font=("Microsoft YaHei UI", 12, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color="#2563EB",
+            height=34,
+            command=self._handle_save_mic_config,
+        ).pack(side="left")
+        self.mic_save_lbl = ctk.CTkLabel(save_row, text="", font=("Microsoft YaHei UI", 12), text_color=ACCENT_GREEN)
+        self.mic_save_lbl.pack(side="left", padx=12)
+
+        self._refresh_mic_devices()
+
+    def _refresh_mic_devices(self) -> None:
+        devices = self.virtual_mic.refresh_devices()
+        st = self.virtual_mic.get_status(include_devices=False)
+        names = [d.name for d in devices] if devices else ["（未找到音频输出设备）"]
+        self.mic_device_menu.configure(values=names)
+        current_name = st.get("device_name") or names[0]
+        if current_name in names:
+            self.mic_device_var.set(current_name)
+        else:
+            self.mic_device_var.set(names[0])
+
+        if st.get("vb_cable_installed"):
+            self.vbcable_status_lbl.configure(
+                text="✅ 已检测到 VB-Cable 虚拟声卡（可直接作为电脑麦克风使用）",
+                text_color=ACCENT_GREEN,
+            )
+        else:
+            self.vbcable_status_lbl.configure(
+                text="⚠ 未检测到 VB-Cable 虚拟声卡（请点击右侧下载安装，或先选扬声器测试）",
+                text_color=ACCENT_AMBER,
+            )
+        self._apply_mic_status_ui(st)
+
+    def _on_select_mic_device(self, choice: str) -> None:
+        if choice.startswith("（"):
+            return
+        self.virtual_mic.select_device(choice)
+        self.cfg.virtual_mic.device_name = choice
+        self._append_log(f"🎙 已切换无线麦克风输出设备: {choice}")
+        self._apply_mic_status_ui(self.virtual_mic.get_status(include_devices=False))
+
+    def _on_toggle_mic_mute(self) -> None:
+        muted = bool(self.mic_mute_var.get())
+        self.virtual_mic.set_muted(muted)
+        self._apply_mic_status_ui(self.virtual_mic.get_status(include_devices=False))
+
+    def _on_mic_gain_slide(self, value: float) -> None:
+        v = round(float(value), 2)
+        self.mic_gain_lbl.configure(text=f"麦克风软件增益：{v:.2f}x")
+        self.virtual_mic.set_gain(v)
+
+    def _on_mic_ng_slide(self, value: float) -> None:
+        db = round(float(value), 0)
+        self.mic_ng_lbl.configure(text=f"降噪门限阈值：{db:.0f} dB")
+        self.virtual_mic.set_noise_gate(bool(self.mic_ng_var.get()), db)
+
+    def _on_mic_buf_slide(self, value: float) -> None:
+        ms = int(round(float(value)))
+        self.mic_buf_lbl.configure(text=f"抗抖动缓冲延迟：{ms} ms")
+        self.virtual_mic.set_jitter_buffer_ms(ms)
+
+    def _on_mic_dsp_changed(self) -> None:
+        self.virtual_mic.set_noise_gate(bool(self.mic_ng_var.get()), float(self.mic_ng_slider.get()))
+
+    def _handle_save_mic_config(self) -> None:
+        try:
+            saved = save_config(self.cfg)
+            self.mic_save_lbl.configure(text=f"✅ 已保存到 {saved.name}", text_color=ACCENT_GREEN)
+            self._append_log("已保存无线麦克风设备与音频参数配置。")
+        except Exception as exc:
+            self.mic_save_lbl.configure(text=f"⚠ 保存失败: {exc}", text_color=ACCENT_RED)
+
+    def _apply_mic_status_ui(self, st: dict) -> None:
+        active = bool(st.get("active", False))
+        muted = bool(st.get("muted", False))
+        level = float(st.get("level", 0.0))
+        dev_name = str(st.get("device_name", "") or "未选择设备")
+        sr = int(st.get("sample_rate", 48000))
+        buf_ms = float(st.get("buffer_ms", 0.0))
+        dropped = int(st.get("packets_dropped", 0))
+        underruns = int(st.get("underruns", 0))
+        transport = str(st.get("transport", "udp")).upper()
+
+        if self.mic_mute_var.get() != muted:
+            self.mic_mute_var.set(muted)
+
+        self.mic_vu_bar.set(max(0.0, min(1.0, level)))
+        if active and not muted:
+            bar_color = ACCENT_RED if level > 0.88 else (ACCENT_AMBER if level > 0.7 else ACCENT_GREEN)
+            self.mic_vu_bar.configure(progress_color=bar_color)
+            self.mic_header_badge.configure(
+                text=" 🎙 麦克风 LIVE ", fg_color="#064E3B", text_color="#34D399"
+            )
+            self.mic_live_lbl.configure(
+                text=f"● 正在收音 ({transport}) -> {dev_name}",
+                text_color=ACCENT_GREEN,
+            )
+        elif active and muted:
+            self.mic_vu_bar.configure(progress_color=ACCENT_RED)
+            self.mic_header_badge.configure(
+                text=" 🔇 麦克风静音 ", fg_color="#7F1D1D", text_color="#FCA5A5"
+            )
+            self.mic_live_lbl.configure(
+                text=f"● 已静音（连接保持中）-> {dev_name}",
+                text_color=ACCENT_RED,
+            )
+        else:
+            self.mic_vu_bar.configure(progress_color=BORDER_DARK)
+            self.mic_header_badge.configure(
+                text=" 🎙 麦克风待机 ", fg_color=ELEVATED_DARK, text_color=TEXT_MUTED
+            )
+            err = st.get("error")
+            if err:
+                self.mic_live_lbl.configure(text=f"⚠ {err}", text_color=ACCENT_RED)
+            else:
+                self.mic_live_lbl.configure(
+                    text="● 当前待机（请在手机/平板端开启无线麦克风）",
+                    text_color=TEXT_MUTED,
+                )
+
+        self.mic_stats_lbl.configure(
+            text=f"缓冲: {buf_ms:.0f}ms · {sr}Hz · 丢包: {dropped} · 欠载: {underruns}"
+        )
+
     def _build_settings_tab(self, parent: ctk.CTkFrame) -> None:
         scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
         scroll.pack(fill="both", expand=True, pady=(4, 0))
@@ -727,6 +1086,9 @@ class VibeRemoteDesktopApp:
                     state, detail = ev.payload  # type: ignore[misc]
                     color = ACCENT_GREEN if state == "ready" else (ACCENT_RED if state == "error" else ACCENT_AMBER)
                     self.asr_badge.configure(text=str(detail), text_color=color)
+                elif ev.kind == "mic":
+                    if isinstance(ev.payload, dict):
+                        self._apply_mic_status_ui(ev.payload)
                 elif ev.kind == "overlay":
                     st, msg, hide_ms = ev.payload  # type: ignore[misc]
                     self.overlay.show(st, msg, hide_ms)

@@ -24,6 +24,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -32,6 +34,35 @@ enum class ConnectionState {
     CONNECTING,
     CONNECTED,
 }
+
+data class VirtualMicDevice(
+    val id: Int,
+    val name: String,
+    val hostapi: String,
+    val defaultSampleRate: Int,
+    val isVirtualCable: Boolean,
+)
+
+data class VirtualMicStatus(
+    val active: Boolean = false,
+    val muted: Boolean = false,
+    val transport: String = "udp",
+    val vbCableInstalled: Boolean = false,
+    val deviceName: String = "",
+    val deviceIsVirtualCable: Boolean = false,
+    val sampleRate: Int = 48000,
+    val gain: Float = 1.0f,
+    val noiseGateEnabled: Boolean = false,
+    val noiseGateDb: Float = -45f,
+    val jitterBufferMs: Int = 40,
+    val remoteLevel: Float = 0f,
+    val bufferMs: Float = 0f,
+    val packetsReceived: Int = 0,
+    val packetsDropped: Int = 0,
+    val underruns: Int = 0,
+    val error: String? = null,
+    val devices: List<VirtualMicDevice> = emptyList(),
+)
 
 data class ServerStatus(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
@@ -44,6 +75,7 @@ data class ServerStatus(
     val lastTranscript: String = "",
     val lastLatencyMs: Int = 0,
     val history: List<String> = emptyList(),
+    val virtualMic: VirtualMicStatus = VirtualMicStatus(),
 )
 
 class RemoteClient(
@@ -72,6 +104,9 @@ class RemoteClient(
     private var udpSocket: DatagramSocket? = null
 
     @Volatile
+    private var micUdpSocket: DatagramSocket? = null
+
+    @Volatile
     private var cachedUdpAddress: InetAddress? = null
 
     @Volatile
@@ -96,6 +131,7 @@ class RemoteClient(
         scope.launch(Dispatchers.IO) {
             cachedUdpAddress = runCatching { InetAddress.getByName(config.host) }.getOrNull()
             udpSocket = runCatching { DatagramSocket() }.getOrNull()
+            micUdpSocket = runCatching { DatagramSocket() }.getOrNull()
         }
 
         openWebSocket(config)
@@ -118,6 +154,8 @@ class RemoteClient(
         webSocket = null
         udpSocket?.close()
         udpSocket = null
+        micUdpSocket?.close()
+        micUdpSocket = null
     }
 
     private fun openWebSocket(config: ConnectionConfig) {
@@ -199,11 +237,41 @@ class RemoteClient(
                 val asrReady = obj.optBoolean("asr_ready", false)
                 val asrErr = obj.optString("asr_error").takeIf { it.isNotBlank() && it != "null" }
                 val llmEnabled = obj.optBoolean("llm_polish_enabled", false)
+                val vmicObj = obj.optJSONObject("virtual_mic")
+                val vmicStatus = if (vmicObj != null) {
+                    parseVirtualMicStatus(vmicObj, _status.value.virtualMic)
+                } else {
+                    _status.value.virtualMic
+                }
                 _status.value = _status.value.copy(
                     asrReady = asrReady,
                     asrError = asrErr,
                     llmPolishAvailable = llmEnabled,
+                    virtualMic = vmicStatus,
                     statusMessage = if (asrReady) "已连接 · SenseVoice 就绪" else "已连接 · 模型加载中...",
+                )
+            }
+
+            "mic_status" -> {
+                val updatedMic = parseVirtualMicStatus(obj, _status.value.virtualMic)
+                _status.value = _status.value.copy(virtualMic = updatedMic)
+                val micErr = updatedMic.error
+                if (!micErr.isNullOrBlank()) {
+                    onServerError(micErr)
+                }
+            }
+
+            "mic_telemetry" -> {
+                val prev = _status.value.virtualMic
+                _status.value = _status.value.copy(
+                    virtualMic = prev.copy(
+                        remoteLevel = obj.optDouble("level", prev.remoteLevel.toDouble()).toFloat(),
+                        bufferMs = obj.optDouble("buffer_ms", prev.bufferMs.toDouble()).toFloat(),
+                        packetsReceived = obj.optInt("packets_received", prev.packetsReceived),
+                        packetsDropped = obj.optInt("packets_dropped", prev.packetsDropped),
+                        underruns = obj.optInt("underruns", prev.underruns),
+                        muted = obj.optBoolean("muted", prev.muted),
+                    )
                 )
             }
 
@@ -273,6 +341,144 @@ class RemoteClient(
                     }
                 }
             }
+        }
+    }
+
+    private fun parseVirtualMicStatus(obj: JSONObject, fallback: VirtualMicStatus): VirtualMicStatus {
+        val devArray = obj.optJSONArray("devices")
+        val devices = if (devArray != null) {
+            buildList {
+                for (i in 0 until devArray.length()) {
+                    val d = devArray.optJSONObject(i) ?: continue
+                    add(
+                        VirtualMicDevice(
+                            id = d.optInt("id", i),
+                            name = d.optString("name", ""),
+                            hostapi = d.optString("hostapi", ""),
+                            defaultSampleRate = d.optInt("default_samplerate", 48000),
+                            isVirtualCable = d.optBoolean("is_virtual_cable", false),
+                        )
+                    )
+                }
+            }
+        } else {
+            fallback.devices
+        }
+        val errRaw = obj.optString("error", "")
+        val err = errRaw.takeIf { it.isNotBlank() && it != "null" }
+        return VirtualMicStatus(
+            active = obj.optBoolean("active", fallback.active),
+            muted = obj.optBoolean("muted", fallback.muted),
+            transport = obj.optString("transport", fallback.transport),
+            vbCableInstalled = obj.optBoolean("vb_cable_installed", fallback.vbCableInstalled),
+            deviceName = obj.optString("device_name", fallback.deviceName),
+            deviceIsVirtualCable = obj.optBoolean("device_is_virtual_cable", fallback.deviceIsVirtualCable),
+            sampleRate = obj.optInt("sample_rate", fallback.sampleRate),
+            gain = obj.optDouble("gain", fallback.gain.toDouble()).toFloat(),
+            noiseGateEnabled = obj.optBoolean("noise_gate_enabled", fallback.noiseGateEnabled),
+            noiseGateDb = obj.optDouble("noise_gate_db", fallback.noiseGateDb.toDouble()).toFloat(),
+            jitterBufferMs = obj.optInt("jitter_buffer_ms", fallback.jitterBufferMs),
+            remoteLevel = obj.optDouble("level", fallback.remoteLevel.toDouble()).toFloat(),
+            bufferMs = obj.optDouble("buffer_ms", fallback.bufferMs.toDouble()).toFloat(),
+            packetsReceived = obj.optInt("packets_received", fallback.packetsReceived),
+            packetsDropped = obj.optInt("packets_dropped", fallback.packetsDropped),
+            underruns = obj.optInt("underruns", fallback.underruns),
+            error = err,
+            devices = devices,
+        )
+    }
+
+    fun sendMicStart(
+        sampleRate: Int,
+        transport: String,
+        deviceName: String = "",
+        gain: Float = 1.0f,
+        muted: Boolean = false,
+        noiseGateEnabled: Boolean = false,
+        noiseGateDb: Float = -45f,
+        jitterBufferMs: Int = 40,
+    ) {
+        val obj = JSONObject()
+            .put("type", "mic_start")
+            .put("sample_rate", sampleRate)
+            .put("transport", transport)
+            .put("gain", gain.toDouble())
+            .put("muted", muted)
+            .put("noise_gate_enabled", noiseGateEnabled)
+            .put("noise_gate_db", noiseGateDb.toDouble())
+            .put("jitter_buffer_ms", jitterBufferMs)
+        if (deviceName.isNotBlank()) {
+            obj.put("device_name", deviceName)
+        }
+        sendJson(obj)
+    }
+
+    fun sendMicStop() {
+        sendJson(JSONObject().put("type", "mic_stop"))
+    }
+
+    fun sendMicConfig(
+        muted: Boolean? = null,
+        gain: Float? = null,
+        noiseGateEnabled: Boolean? = null,
+        noiseGateDb: Float? = null,
+        jitterBufferMs: Int? = null,
+        deviceName: String? = null,
+    ) {
+        val obj = JSONObject().put("type", "mic_config")
+        if (muted != null) obj.put("muted", muted)
+        if (gain != null) obj.put("gain", gain.toDouble())
+        if (noiseGateEnabled != null) obj.put("noise_gate_enabled", noiseGateEnabled)
+        if (noiseGateDb != null) obj.put("noise_gate_db", noiseGateDb.toDouble())
+        if (jitterBufferMs != null) obj.put("jitter_buffer_ms", jitterBufferMs)
+        if (deviceName != null) obj.put("device_name", deviceName)
+        sendJson(obj)
+    }
+
+    fun requestMicDevices() {
+        sendJson(JSONObject().put("type", "mic_devices"))
+    }
+
+    fun sendMicWsChunk(pcmBytes: ByteArray) {
+        webSocket?.send(pcmBytes.toByteString(0, pcmBytes.size))
+    }
+
+    /**
+     * Blocking send intended to run directly on the dedicated IO audio-capture thread
+     * for minimal latency (100 packets/sec @ 10ms frame size).
+     */
+    fun sendUdpMicFrameDirect(pcmBytes: ByteArray, sampleRate: Int, seq: Int) {
+        val cfg = activeConfig ?: return
+        var addr = cachedUdpAddress
+        if (addr == null) {
+            addr = runCatching { InetAddress.getByName(cfg.host) }.getOrNull() ?: return
+            cachedUdpAddress = addr
+        }
+        var sock = micUdpSocket
+        if (sock == null || sock.isClosed) {
+            sock = runCatching { DatagramSocket() }.getOrNull() ?: return
+            micUdpSocket = sock
+        }
+        val tokenBytes = cfg.token.toByteArray(Charsets.UTF_8)
+        if (tokenBytes.isEmpty() || tokenBytes.size > 64) return
+        val packetBytes = ByteBuffer
+            .allocate(4 + tokenBytes.size + 8 + pcmBytes.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .put('V'.code.toByte())
+            .put('M'.code.toByte())
+            .put(1.toByte())
+            .put(tokenBytes.size.toByte())
+            .put(tokenBytes)
+            .putInt(seq)
+            .putInt(sampleRate)
+            .put(pcmBytes)
+            .array()
+
+        runCatching {
+            sock.send(DatagramPacket(packetBytes, packetBytes.size, addr, cfg.udpPort))
+        }.onFailure {
+            runCatching { sock.close() }
+            micUdpSocket = runCatching { DatagramSocket() }.getOrNull()
         }
     }
 
