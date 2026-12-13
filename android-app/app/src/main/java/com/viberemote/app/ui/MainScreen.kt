@@ -392,11 +392,11 @@ fun MainScreen(
                     ) {
                         val stealthHint = when {
                             isAnyAudioActive && isAudioMuted -> "🔇 无线音频已静音\n双击屏幕任意位置退出黑屏"
-                            isMicStreaming && isSpeakerStreaming -> "🎧 双向耳麦黑屏运行中（按音量-切换静音）\n双击屏幕任意位置退出黑屏"
-                            isSpeakerStreaming -> "🔊 无线音响黑屏播放中（系统音量键调音量）\n双击屏幕任意位置退出黑屏"
-                            isMicStreaming -> "● 无线麦克风黑屏收音中（按音量-一键静音）\n双击屏幕任意位置退出黑屏"
+                            isMicStreaming && isSpeakerStreaming -> "🎧 双向耳麦黑屏运行中（实体音量键调音量）\n双击屏幕任意位置退出黑屏"
+                            isSpeakerStreaming -> "🔊 无线音响黑屏播放中（实体音量键调音量）\n双击屏幕任意位置退出黑屏"
+                            isMicStreaming -> "● 无线麦克风黑屏收音中（实体音量键调音量）\n双击屏幕任意位置退出黑屏"
                             isRecording -> "● 正在盲操录音（松开音量-发送）"
-                            else -> "黑屏盲操已开启 · 按住「音量-」说话\n双击屏幕任意位置退出"
+                            else -> "黑屏盲操已开启\n双击屏幕任意位置退出"
                         }
                         Text(
                             text = stealthHint,

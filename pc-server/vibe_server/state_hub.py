@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,18 @@ class ServerStateHub:
         self.connected_clients: int = 0
         self.asr_state: str = "loading"
         self.asr_detail: str = "正在加载 SenseVoiceSmall 模型..."
+        self._broadcaster: Callable[[dict], None] | None = None
+
+    def set_broadcaster(self, fn: Callable[[dict], None] | None) -> None:
+        self._broadcaster = fn
+
+    def broadcast_to_clients(self, payload: dict) -> None:
+        fn = self._broadcaster
+        if fn is not None:
+            try:
+                fn(payload)
+            except Exception:
+                pass
 
     def push_log(self, message: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")

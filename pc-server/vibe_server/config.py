@@ -105,6 +105,7 @@ class WirelessSpeakerConfig:
     volume: float = 1.0
     channels: int = 2
     auto_switch_default_output: bool = True
+    follow_windows_default_output: bool = False
 
 
 @dataclass
@@ -224,6 +225,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             volume=float(spk_raw.get("volume", 1.0)),
             channels=int(spk_raw.get("channels", 2)),
             auto_switch_default_output=bool(spk_raw.get("auto_switch_default_output", True)),
+            follow_windows_default_output=bool(spk_raw.get("follow_windows_default_output", False)),
         ),
     )
     return cfg
@@ -297,6 +299,7 @@ def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
         f"volume = {cfg.wireless_speaker.volume}",
         f"channels = {cfg.wireless_speaker.channels}",
         f"auto_switch_default_output = {'true' if cfg.wireless_speaker.auto_switch_default_output else 'false'}",
+        f"follow_windows_default_output = {'true' if cfg.wireless_speaker.follow_windows_default_output else 'false'}",
         "",
     ])
     path.write_text("\n".join(lines), encoding="utf-8")

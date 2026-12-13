@@ -379,6 +379,7 @@ def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
             volume=1.25,
             channels=2,
             auto_switch_default_output=False,
+            follow_windows_default_output=True,
         ),
     )
     path = tmp_path / "config.toml"
@@ -388,6 +389,7 @@ def test_wireless_speaker_config_and_websocket_lifecycle(tmp_path) -> None:
     assert abs(reloaded.wireless_speaker.volume - 1.25) < 1e-5
     assert reloaded.wireless_speaker.channels == 2
     assert reloaded.wireless_speaker.auto_switch_default_output is False
+    assert reloaded.wireless_speaker.follow_windows_default_output is True
 
     class _MockSpeakerStreamer(SystemAudioStreamer):
         def refresh_devices(self, exclude_device_name: str = ""):

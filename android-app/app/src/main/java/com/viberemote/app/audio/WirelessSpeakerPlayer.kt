@@ -43,6 +43,7 @@ class WirelessSpeakerPlayer(
     private val reorderMap = TreeMap<Long, DecodedSpeakerChunk>()
     private var expectedSeq: Long = -1L
     private var bufferedBytes: Int = 0
+    private var primed: Boolean = false
     private var lastSampleL: Short = 0
     private var lastSampleR: Short = 0
     private var wasSilent: Boolean = true
@@ -55,7 +56,7 @@ class WirelessSpeakerPlayer(
     var isMuted: Boolean = false
 
     @Volatile
-    var targetBufferMs: Int = 35
+    var targetBufferMs: Int = 80
 
     @Volatile
     var localUdpPort: Int = 0
@@ -73,12 +74,13 @@ class WirelessSpeakerPlayer(
         onError: (String) -> Unit,
     ): Int {
         stop()
-        targetBufferMs = bufferMs.coerceIn(20, 140)
+        targetBufferMs = bufferMs.coerceIn(30, 180)
         levelCallback = onLevel
         synchronized(bufferLock) {
             reorderMap.clear()
             expectedSeq = -1L
             bufferedBytes = 0
+            primed = false
         }
         lastSampleL = 0
         lastSampleR = 0
@@ -88,7 +90,10 @@ class WirelessSpeakerPlayer(
         var boundPort = 0
         if (transport == MicTransportMode.UDP) {
             val sock = runCatching {
-                DatagramSocket().apply { soTimeout = 400 }
+                DatagramSocket().apply {
+                    soTimeout = 400
+                    runCatching { receiveBufferSize = 262144 }
+                }
             }.getOrElse { exc ->
                 isPlaying = false
                 onError("无法创建音响接收 UDP 端口: ${exc.message}")
@@ -133,22 +138,29 @@ class WirelessSpeakerPlayer(
             }
         }
 
-        // Dedicated AudioTrack consumer with seq±4 reorder window, PLC fade, and continuous clock
+        // Dedicated AudioTrack consumer: pre-buffers before playback, lets hardware AudioTrack ring
+        // buffer absorb short Wi-Fi jitter instead of injecting choppy silence frames!
         playbackJob = scope.launch(Dispatchers.IO) {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             var currentRate = 48000
             var currentChannels = 2
             var levelTick = 0
-            var silenceFrame = ByteArray((currentRate / 100) * currentChannels * 2)
+            var idleSinceMs = 0L
 
             while (isActive && isPlaying) {
-                val chunk = popNextChunk(waitMs = 12L)
+                val chunk = popNextChunk(
+                    sampleRate = currentRate,
+                    channels = currentChannels,
+                    waitMs = 60L,
+                )
                 if (chunk == null) {
-                    onLevel(0f)
-                    val track = audioTrack
-                    if (track != null) {
-                        // Keep AudioTrack hardware clock continuous with smooth fade-out -> silence
-                        if (!wasSilent) {
+                    val nowMs = System.currentTimeMillis()
+                    if (idleSinceMs == 0L) idleSinceMs = nowMs
+                    // Only treat as true silence / underrun after 150ms of no packets
+                    if (nowMs - idleSinceMs >= 150L) {
+                        onLevel(0f)
+                        val track = audioTrack
+                        if (track != null && !wasSilent) {
                             val fade = buildFadeOutFrame(
                                 currentChannels,
                                 lastSampleL,
@@ -159,13 +171,14 @@ class WirelessSpeakerPlayer(
                             lastSampleL = 0
                             lastSampleR = 0
                             wasSilent = true
-                        }
-                        runCatching {
-                            track.write(silenceFrame, 0, silenceFrame.size, AudioTrack.WRITE_BLOCKING)
+                            synchronized(bufferLock) {
+                                primed = false
+                            }
                         }
                     }
                     continue
                 }
+                idleSinceMs = 0L
 
                 if (audioTrack == null || chunk.sampleRate != currentRate || chunk.channels != currentChannels) {
                     releaseAudioTrack()
@@ -181,7 +194,6 @@ class WirelessSpeakerPlayer(
                     audioTrack = created
                     currentRate = chunk.sampleRate
                     currentChannels = chunk.channels
-                    silenceFrame = ByteArray((currentRate / 100) * currentChannels * 2)
                     wasSilent = true
                     runCatching { created.play() }
                 }
@@ -190,9 +202,6 @@ class WirelessSpeakerPlayer(
                 if (isMuted) {
                     onLevel(0f)
                     wasSilent = true
-                    runCatching {
-                        track.write(silenceFrame, 0, silenceFrame.size, AudioTrack.WRITE_BLOCKING)
-                    }
                     continue
                 }
 
@@ -242,16 +251,16 @@ class WirelessSpeakerPlayer(
         val item = DecodedSpeakerChunk(channels, seq, sampleRate, pcm)
 
         synchronized(bufferLock) {
-            // Drop strictly stale packets older than our played cursor (with uint32 wraparound guard)
             if (expectedSeq >= 0L) {
                 val delta = (seq - expectedSeq) and 0xFFFFFFFFL
                 if (delta > 0x80000000L) {
                     return
                 }
-                // Huge jump (> 500 packets, e.g. server restarted) -> reset cursor cleanly
-                if (delta > 500L) {
+                // Large discontinuity (server restart / long silence jump) -> reset cursor cleanly
+                if (delta > 400L) {
                     reorderMap.clear()
                     bufferedBytes = 0
+                    primed = false
                     expectedSeq = seq
                 }
             } else {
@@ -262,10 +271,15 @@ class WirelessSpeakerPlayer(
                 bufferedBytes += pcm.size
             }
 
-            // Target-latency aligned trimming: only trim when backlog exceeds max(2.5x target, 90ms)
             val bytesPerMs = maxOf(1, (sampleRate * channels * 2) / 1000)
             val targetBytes = targetBufferMs * bytesPerMs
-            val maxBytes = maxOf((targetBytes * 5) / 2, 90 * bytesPerMs)
+            val primeBytes = maxOf(bytesPerMs * 25, (targetBytes * 6) / 10)
+            if (!primed && bufferedBytes >= primeBytes) {
+                primed = true
+            }
+
+            // Conservative latency trim: only trim when backlog exceeds max(3x target, 180ms)
+            val maxBytes = maxOf(targetBytes * 3, 180 * bytesPerMs)
             if (bufferedBytes > maxBytes) {
                 while (bufferedBytes > targetBytes && reorderMap.size > 1) {
                     val firstKey = reorderMap.firstKey()
@@ -278,15 +292,27 @@ class WirelessSpeakerPlayer(
         }
     }
 
-    private fun popNextChunk(waitMs: Long): DecodedSpeakerChunk? {
+    private fun popNextChunk(sampleRate: Int, channels: Int, waitMs: Long): DecodedSpeakerChunk? {
         synchronized(bufferLock) {
+            if (!primed) {
+                val bytesPerMs = maxOf(1, (sampleRate * channels * 2) / 1000)
+                val primeBytes = maxOf(bytesPerMs * 25, (targetBufferMs * bytesPerMs * 6) / 10)
+                if (bufferedBytes < primeBytes) {
+                    runCatching { bufferLock.wait(waitMs) }
+                }
+                if (bufferedBytes < primeBytes) {
+                    // If a small burst arrived and stopped (e.g. short UI chime), play it once
+                    if (reorderMap.isEmpty()) return null
+                }
+                primed = true
+            }
+
             if (reorderMap.isEmpty()) {
                 runCatching { bufferLock.wait(waitMs) }
             }
             if (reorderMap.isEmpty()) return null
 
             val firstKey = reorderMap.firstKey()
-            // Exact in-order packet ready immediately
             if (expectedSeq < 0L || firstKey == expectedSeq) {
                 val chunk = reorderMap.remove(firstKey) ?: return null
                 bufferedBytes = maxOf(0, bufferedBytes - chunk.pcm16.size)
@@ -294,10 +320,10 @@ class WirelessSpeakerPlayer(
                 return chunk
             }
 
-            // Small seq±4 reorder window: if gap <= 4 and queue is small, wait briefly for late packet
+            // Small seq±6 reorder window for out-of-order Wi-Fi UDP packets
             val gap = (firstKey - expectedSeq) and 0xFFFFFFFFL
-            if (gap in 1L..4L && reorderMap.size < 4) {
-                runCatching { bufferLock.wait(min(waitMs, 10L)) }
+            if (gap in 1L..6L && reorderMap.size < 6) {
+                runCatching { bufferLock.wait(min(waitMs, 16L)) }
                 if (reorderMap.containsKey(expectedSeq)) {
                     val exact = reorderMap.remove(expectedSeq) ?: return null
                     bufferedBytes = maxOf(0, bufferedBytes - exact.pcm16.size)
@@ -306,7 +332,6 @@ class WirelessSpeakerPlayer(
                 }
             }
 
-            // Late packet didn't arrive in window -> advance to earliest available packet cleanly
             val nextKey = reorderMap.firstKey()
             val next = reorderMap.remove(nextKey) ?: return null
             bufferedBytes = maxOf(0, bufferedBytes - next.pcm16.size)
@@ -382,8 +407,10 @@ class WirelessSpeakerPlayer(
         )
         if (minBuf <= 0) return null
 
+        // Give AudioFlinger a generous hardware ring buffer (2x minBuf or targetBufferMs) so
+        // normal Wi-Fi bursts never underrun the hardware DAC!
         val targetBytes = (sampleRate * channels * 2 * targetBufferMs) / 1000
-        val bufSize = maxOf(minBuf, targetBytes)
+        val bufSize = maxOf(minBuf * 2, targetBytes)
 
         val attrs = AudioAttributes.Builder()
             .setUsage(
@@ -414,9 +441,9 @@ class WirelessSpeakerPlayer(
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-            // Avoid combining PERFORMANCE_MODE_LOW_LATENCY with USAGE_VOICE_COMMUNICATION
-            // (some tablets/phones route audio to earpiece or degrade voice quality when combined)
-            if (!duplexVoiceMode) {
+            // Keep normal mode (not LOW_LATENCY) when buffer >= 60ms or in duplex mode:
+            // Android's normal mixer track uses a much smoother hardware pipeline with far fewer dropouts.
+            if (!duplexVoiceMode && targetBufferMs <= 50) {
                 builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
             builder.build().takeIf { it.state == AudioTrack.STATE_INITIALIZED }
@@ -445,6 +472,7 @@ class WirelessSpeakerPlayer(
             reorderMap.clear()
             bufferedBytes = 0
             expectedSeq = -1L
+            primed = false
             bufferLock.notifyAll()
         }
         playbackJob?.cancel()

@@ -34,7 +34,7 @@ data class ConnectionConfig(
     val naturalScroll: Boolean = true,
     val autoEnter: Boolean = true,
     val llmPolish: Boolean = false,
-    val volumeKeyBlindMode: Boolean = true,
+    val volumeKeyBlindMode: Boolean = false,
     val volumeUpAction: VolumeUpAction = VolumeUpAction.ENTER,
     val githubToken: String = "",
     val audioRole: WirelessAudioRole = WirelessAudioRole.MIC_ONLY,
@@ -48,7 +48,7 @@ data class ConnectionConfig(
     val preferredMicDevice: String = "",
     val speakerVolume: Float = 1.0f,
     val speakerChannels: Int = 2,
-    val speakerBufferMs: Int = 35,
+    val speakerBufferMs: Int = 80,
     val preferredSpeakerDevice: String = "",
 ) {
     val isValid: Boolean
@@ -94,6 +94,17 @@ class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("viberemote_prefs", Context.MODE_PRIVATE)
 
     fun load(): ConnectionConfig {
+        // One-time v1.0.0 migration: restore native hardware volume keys & smooth 80ms speaker buffer
+        val schemaVer = prefs.getInt("prefs_schema_version", 1)
+        if (schemaVer < 2) {
+            val oldSpkBuf = prefs.getInt("speaker_buffer_ms", 80)
+            prefs.edit()
+                .putBoolean("volume_blind", false)
+                .putInt("speaker_buffer_ms", if (oldSpkBuf < 60) 80 else oldSpkBuf)
+                .putInt("prefs_schema_version", 2)
+                .apply()
+        }
+
         val actionName = prefs.getString("volume_up_action", VolumeUpAction.ENTER.name)
         val action = VolumeUpAction.entries.firstOrNull { it.name == actionName } ?: VolumeUpAction.ENTER
 
@@ -118,7 +129,7 @@ class ConfigStore(context: Context) {
             naturalScroll = prefs.getBoolean("natural_scroll", true),
             autoEnter = prefs.getBoolean("auto_enter", true),
             llmPolish = prefs.getBoolean("llm_polish", false),
-            volumeKeyBlindMode = prefs.getBoolean("volume_blind", true),
+            volumeKeyBlindMode = prefs.getBoolean("volume_blind", false),
             volumeUpAction = action,
             githubToken = prefs.getString("github_token", "").orEmpty(),
             audioRole = role,
@@ -132,7 +143,7 @@ class ConfigStore(context: Context) {
             preferredMicDevice = prefs.getString("preferred_mic_device", "").orEmpty(),
             speakerVolume = prefs.getFloat("speaker_volume", 1.0f),
             speakerChannels = prefs.getInt("speaker_channels", 2),
-            speakerBufferMs = prefs.getInt("speaker_buffer_ms", 35),
+            speakerBufferMs = prefs.getInt("speaker_buffer_ms", 80),
             preferredSpeakerDevice = prefs.getString("preferred_speaker_device", "").orEmpty(),
         )
     }

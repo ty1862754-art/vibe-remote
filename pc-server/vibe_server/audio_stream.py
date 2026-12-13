@@ -336,6 +336,10 @@ class SystemAudioStreamer:
         with self._lock:
             self.cfg.auto_switch_default_output = bool(enabled)
 
+    def set_follow_windows_default_output(self, enabled: bool) -> None:
+        with self._lock:
+            self.cfg.follow_windows_default_output = bool(enabled)
+
     def update_udp_target(self, addr: tuple[str, int]) -> None:
         """Accept SREG|<token> (token already verified in udp_server) even if phone IP changed."""
         with self._lock:
@@ -442,7 +446,8 @@ class SystemAudioStreamer:
             sr = chosen.default_samplerate or TARGET_SPEAKER_SAMPLE_RATE
             in_ch = max(1, chosen.max_input_channels)
             out_sr = TARGET_SPEAKER_SAMPLE_RATE
-            frames_per_buf = max(128, int(round(sr * (0.005 if self._transport == "udp" else 0.020))))
+            # ~10ms capture block (split to 1400B MTU-safe UDP frames = ~137 pps instead of 200 pps)
+            frames_per_buf = max(240, int(round(sr * (0.010 if self._transport == "udp" else 0.020))))
 
             self._capture_samplerate = sr
             self._output_samplerate = out_sr
@@ -466,7 +471,12 @@ class SystemAudioStreamer:
                     break
 
             if self._transport == "udp":
-                self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                except OSError:
+                    pass
+                self._udp_sock = sock
 
             # Real-time PortAudio callback: ONLY enqueue raw bytes (zero NumPy / zero locks / zero socket I/O)
             cap_queue = self._capture_queue
@@ -581,8 +591,8 @@ class SystemAudioStreamer:
             self._silent_blocks = 0
             self._last_signal_ts = now
 
-        # Split large WASAPI callback blocks into MTU-safe chunks
-        max_payload_bytes = 960 if transport == "udp" else 3840
+        # Split WASAPI blocks into MTU-safe chunks (1400B UDP = ~137 pps; 3840B WS = 50 pps)
+        max_payload_bytes = 1400 if transport == "udp" else 3840
         align = out_ch * 2
         max_payload_bytes = max(align, (max_payload_bytes // align) * align)
 
@@ -683,6 +693,7 @@ class SystemAudioStreamer:
                 "has_signal": has_signal,
                 "no_signal_warning": no_signal_warning,
                 "auto_switch_default_output": self.cfg.auto_switch_default_output,
+                "follow_windows_default_output": self.cfg.follow_windows_default_output,
                 "switched_default_output": self._switched_default_output,
                 "error": self._error,
             }

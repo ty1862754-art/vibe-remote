@@ -30,6 +30,7 @@ from .tray import SystemTrayController, set_console_visible
 from .udp_server import start_udp_server
 from .updater import check_latest_release, download_windows_update
 from .virtual_mic import VirtualMicEngine
+from .win_audio import get_default_render_endpoint
 from .win_input import WindowsInputController, is_admin
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,28 @@ def create_app(
     speaker = speaker_streamer or SystemAudioStreamer(app_cfg.wireless_speaker)
     standalone_overlay = StatusOverlay(enabled=app_cfg.server.enable_overlay and not gui_mode)
     active_clients = {"count": 0}
+    connected_ws: set[WebSocket] = set()
+    event_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
+
+    def broadcast_json_threadsafe(payload: dict) -> None:
+        loop = event_loop_ref[0]
+        if loop is None or loop.is_closed():
+            return
+
+        async def _send_all() -> None:
+            for client_ws in list(connected_ws):
+                try:
+                    await client_ws.send_json(payload)
+                except Exception:
+                    pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send_all(), loop)
+        except RuntimeError:
+            pass
+
+    if state_hub is not None:
+        state_hub.set_broadcaster(broadcast_json_threadsafe)
 
     def show_overlay(state: str, message: str = "", auto_hide_ms: int = 0) -> None:
         if gui_mode and state_hub is not None:
@@ -130,12 +153,67 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        event_loop_ref[0] = asyncio.get_running_loop()
         standalone_overlay.start()
         udp_transport = None
         if start_udp:
             udp_transport = await start_udp_server(
                 app_cfg, controller, virtual_mic=vmic, speaker_streamer=speaker
             )
+
+        async def watch_windows_default_output() -> None:
+            last_matched: bool | None = None
+            while True:
+                await asyncio.sleep(0.8)
+                if not app_cfg.wireless_speaker.follow_windows_default_output:
+                    last_matched = None
+                    continue
+                if not connected_ws:
+                    continue
+                target_dev = (
+                    app_cfg.wireless_speaker.device_name
+                    or str(speaker.get_status(include_devices=False).get("device_name", ""))
+                )
+                if not target_dev:
+                    continue
+                ep = await asyncio.to_thread(get_default_render_endpoint)
+                if ep is None:
+                    continue
+                matched = devices_share_same_endpoint(ep.friendly_name, target_dev)
+                if last_matched is None:
+                    last_matched = matched
+                    continue
+                if matched != last_matched:
+                    last_matched = matched
+                    if matched and not speaker.is_active:
+                        if state_hub is not None:
+                            state_hub.push_log(f"🔊 系统声音输出已切至「{ep.friendly_name}」，自动同步开启平板音响")
+                        broadcast_json_threadsafe(
+                            {
+                                "type": "remote_audio_command",
+                                "action": "speaker_start",
+                                "device_name": target_dev,
+                            }
+                        )
+                    elif not matched and speaker.is_active:
+                        if state_hub is not None:
+                            state_hub.push_log(f"🔊 系统声音输出已切回「{ep.friendly_name}」，自动停止平板音响")
+                        # Clear saved default endpoint so stop() doesn't override the user's Win+Ctrl+V selection
+                        with speaker._lock:
+                            speaker._saved_default_endpoint = None
+                            speaker._switched_default_output = False
+                        speaker.stop()
+                        st = speaker.get_status(include_devices=False)
+                        if state_hub is not None:
+                            state_hub.set_speaker(st)
+                        broadcast_json_threadsafe({"type": "speaker_status", **st})
+                        broadcast_json_threadsafe(
+                            {"type": "remote_audio_command", "action": "speaker_stop"}
+                        )
+
+        output_watcher_task: asyncio.Task | None = None
+        if sys.platform == "win32":
+            output_watcher_task = asyncio.create_task(watch_windows_default_output())
 
         async def load_asr_async() -> None:
             if state_hub is not None:
@@ -213,6 +291,14 @@ def create_app(
 
         yield
 
+        if output_watcher_task is not None:
+            output_watcher_task.cancel()
+            try:
+                await output_watcher_task
+            except asyncio.CancelledError:
+                pass
+        if state_hub is not None:
+            state_hub.set_broadcaster(None)
         vmic.stop()
         speaker.stop()
         tray.stop()
@@ -226,6 +312,7 @@ def create_app(
     app.state.asr_engine = asr_engine
     app.state.virtual_mic = vmic
     app.state.speaker_streamer = speaker
+    app.state.broadcast_json = broadcast_json_threadsafe
     app.state.overlay = standalone_overlay
 
     @app.get("/health")
@@ -381,6 +468,7 @@ a {{ color:#60a5fa; }}
             return
 
         await ws.accept()
+        connected_ws.add(ws)
         client_host = ws.client.host if ws.client else "unknown"
         active_clients["count"] += 1
         logger.info("手机客户端已连接: %s", client_host)
@@ -911,6 +999,7 @@ a {{ color:#60a5fa; }}
         except WebSocketDisconnect:
             pass
         finally:
+            connected_ws.discard(ws)
             audio_active = False
             mic_ws_active = False
             await cancel_partial_task()

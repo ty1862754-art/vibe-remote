@@ -701,7 +701,7 @@ private fun AudioHeroCard(
                 }
                 isMicStreaming -> String.format(
                     Locale.US,
-                    "缓冲 %.0fms · 收包 %d · 丢包 %d · 音量-键一键静音",
+                    "缓冲 %.0fms · 收包 %d · 丢包 %d · 实体音量键正常调音量",
                     vmic.bufferMs,
                     vmic.packetsReceived,
                     vmic.packetsDropped,
@@ -1225,16 +1225,41 @@ private fun AudioTuningCard(
                         )
                     }
 
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "音响播放缓冲: ${config.speakerBufferMs} ms（越低音画越同步）",
+                            text = "音响播放缓冲: ${config.speakerBufferMs} ms（流畅推荐 80ms，卡顿选 140ms）",
                             color = TextSecondary,
                             fontSize = 11.sp,
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(45 to "低延迟 45ms", 80 to "流畅 80ms", 140 to "超稳 140ms").forEach { (ms, lbl) ->
+                                val sel = config.speakerBufferMs == ms
+                                Surface(
+                                    color = if (sel) AccentBlue.copy(alpha = 0.2f) else SurfaceElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .border(1.dp, if (sel) AccentBlue else BorderSubtle, RoundedCornerShape(8.dp))
+                                        .clickable { onUpdateSpeakerBufferMs(ms) },
+                                ) {
+                                    Text(
+                                        text = lbl,
+                                        color = if (sel) AccentBlue else TextSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
                         Slider(
                             value = config.speakerBufferMs.toFloat(),
                             onValueChange = { onUpdateSpeakerBufferMs(it.toInt()) },
-                            valueRange = 20f..120f,
+                            valueRange = 30f..180f,
                         )
                     }
                 }

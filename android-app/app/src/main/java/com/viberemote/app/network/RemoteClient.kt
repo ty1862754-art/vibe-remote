@@ -112,6 +112,7 @@ class RemoteClient(
     private val onVoiceIdle: () -> Unit,
     private val onServerError: (String) -> Unit,
     private val onSpeakerBinaryPacket: (ByteArray) -> Unit = {},
+    private val onRemoteAudioCommand: (action: String, deviceName: String) -> Unit = { _, _ -> },
 ) {
     private val okHttp = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -310,6 +311,14 @@ class RemoteClient(
                         noSignalWarning = obj.optBoolean("no_signal_warning", prev.noSignalWarning),
                     )
                 )
+            }
+
+            "remote_audio_command" -> {
+                val action = obj.optString("action", "")
+                val devName = obj.optString("device_name", "")
+                if (action.isNotBlank()) {
+                    onRemoteAudioCommand(action, devName)
+                }
             }
 
             "mic_status" -> {

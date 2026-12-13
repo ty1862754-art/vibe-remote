@@ -796,16 +796,43 @@ class VibeRemoteDesktopApp:
             font=("Microsoft YaHei UI", 13, "bold"),
             text_color=TEXT_PRIMARY,
         ).pack(side="left")
-        ctk.CTkButton(
-            spk_hdr,
-            text="刷新回采声源",
+
+        spk_hdr_btns = ctk.CTkFrame(spk_hdr, fg_color="transparent")
+        spk_hdr_btns.pack(side="right")
+
+        self.spk_remote_toggle_btn = ctk.CTkButton(
+            spk_hdr_btns,
+            text="▶ 推送到平板",
             width=96,
+            height=26,
+            font=("Microsoft YaHei UI", 11, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color="#2563EB",
+            command=self._on_pc_toggle_speaker_remote,
+        )
+        self.spk_remote_toggle_btn.pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            spk_hdr_btns,
+            text="✏ 改名为平板",
+            width=88,
+            height=26,
+            font=("Microsoft YaHei UI", 11),
+            fg_color=ELEVATED_DARK,
+            hover_color=BORDER_DARK,
+            command=self._open_windows_sound_panel,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            spk_hdr_btns,
+            text="刷新声源",
+            width=74,
             height=26,
             font=("Microsoft YaHei UI", 11),
             fg_color=ELEVATED_DARK,
             hover_color=BORDER_DARK,
             command=self._refresh_speaker_devices,
-        ).pack(side="right")
+        ).pack(side="left")
 
         spk_dev_row = ctk.CTkFrame(spk_card, fg_color="transparent")
         spk_dev_row.pack(fill="x", padx=16, pady=(2, 8))
@@ -888,14 +915,25 @@ class VibeRemoteDesktopApp:
         self.spk_vol_slider.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         spk_auto_row = ctk.CTkFrame(spk_card, fg_color="transparent")
-        spk_auto_row.pack(fill="x", padx=16, pady=(0, 12))
+        spk_auto_row.pack(fill="x", padx=16, pady=(0, 6))
         self.spk_auto_switch_var = tk.BooleanVar(value=self.cfg.wireless_speaker.auto_switch_default_output)
         ctk.CTkSwitch(
             spk_auto_row,
-            text="开启无线音响时自动切换电脑默认播放设备（停止时自动还原）",
+            text="平板开音响时自动切换电脑默认输出（停止后还原）",
             variable=self.spk_auto_switch_var,
             font=("Microsoft YaHei UI", 12),
             command=self._on_toggle_speaker_auto_switch,
+        ).pack(side="left")
+
+        spk_follow_row = ctk.CTkFrame(spk_card, fg_color="transparent")
+        spk_follow_row.pack(fill="x", padx=16, pady=(0, 12))
+        self.spk_follow_win_var = tk.BooleanVar(value=self.cfg.wireless_speaker.follow_windows_default_output)
+        ctk.CTkSwitch(
+            spk_follow_row,
+            text="跟随 Windows 声音输出 (Win+Ctrl+V)：选此设备自动推给平板，切回耳机自动停止",
+            variable=self.spk_follow_win_var,
+            font=("Microsoft YaHei UI", 12),
+            command=self._on_toggle_speaker_follow_win,
         ).pack(side="left")
 
         self._refresh_mic_devices()
@@ -932,17 +970,22 @@ class VibeRemoteDesktopApp:
         self.virtual_mic.select_device(choice)
         self.cfg.virtual_mic.device_name = choice
         self._append_log(f"🎙 已切换无线麦克风输出设备: {choice}")
-        self._apply_mic_status_ui(self.virtual_mic.get_status(include_devices=False))
+        st = self.virtual_mic.get_status(include_devices=True)
+        self._apply_mic_status_ui(st)
+        self.hub.broadcast_to_clients({"type": "mic_status", **st})
 
     def _on_toggle_mic_mute(self) -> None:
         muted = bool(self.mic_mute_var.get())
         self.virtual_mic.set_muted(muted)
-        self._apply_mic_status_ui(self.virtual_mic.get_status(include_devices=False))
+        st = self.virtual_mic.get_status(include_devices=False)
+        self._apply_mic_status_ui(st)
+        self.hub.broadcast_to_clients({"type": "mic_status", **st})
 
     def _on_mic_gain_slide(self, value: float) -> None:
         v = round(float(value), 2)
         self.mic_gain_lbl.configure(text=f"麦克风软件增益：{v:.2f}x")
         self.virtual_mic.set_gain(v)
+        self.hub.broadcast_to_clients({"type": "mic_status", **self.virtual_mic.get_status(include_devices=False)})
 
     def _on_mic_ng_slide(self, value: float) -> None:
         db = round(float(value), 0)
@@ -1035,22 +1078,74 @@ class VibeRemoteDesktopApp:
         self.speaker_streamer.select_device(choice)
         self.cfg.wireless_speaker.device_name = choice
         self._append_log(f"🔊 已切换无线音响回采声源: {choice}")
-        self._apply_speaker_status_ui(self.speaker_streamer.get_status(include_devices=False))
+        st = self.speaker_streamer.get_status(include_devices=True)
+        self._apply_speaker_status_ui(st)
+        self.hub.broadcast_to_clients({"type": "speaker_status", **st})
 
     def _on_toggle_speaker_mute(self) -> None:
         muted = bool(self.spk_mute_var.get())
         self.speaker_streamer.set_muted(muted)
-        self._apply_speaker_status_ui(self.speaker_streamer.get_status(include_devices=False))
+        st = self.speaker_streamer.get_status(include_devices=False)
+        self._apply_speaker_status_ui(st)
+        self.hub.broadcast_to_clients({"type": "speaker_status", **st})
 
     def _on_speaker_vol_slide(self, value: float) -> None:
         v = round(float(value), 2)
         self.spk_vol_lbl.configure(text=f"发送音量：{v:.2f}x")
         self.speaker_streamer.set_volume(v)
+        self.hub.broadcast_to_clients({"type": "speaker_status", **self.speaker_streamer.get_status(include_devices=False)})
 
     def _on_toggle_speaker_auto_switch(self) -> None:
         enabled = bool(self.spk_auto_switch_var.get())
         self.speaker_streamer.set_auto_switch_default_output(enabled)
+        if enabled and self.spk_follow_win_var.get():
+            self.spk_follow_win_var.set(False)
+            self.speaker_streamer.set_follow_windows_default_output(False)
         self._append_log("已开启音响自动切换系统默认输出" if enabled else "已关闭音响自动切换系统默认输出")
+
+    def _on_toggle_speaker_follow_win(self) -> None:
+        enabled = bool(self.spk_follow_win_var.get())
+        self.speaker_streamer.set_follow_windows_default_output(enabled)
+        if enabled and self.spk_auto_switch_var.get():
+            self.spk_auto_switch_var.set(False)
+            self.speaker_streamer.set_auto_switch_default_output(False)
+        self._append_log(
+            "已开启跟随 Win+Ctrl+V 自动开关平板音响（选中所选声源即自动推流）"
+            if enabled
+            else "已关闭跟随 Win+Ctrl+V 自动开关"
+        )
+
+    def _on_pc_toggle_speaker_remote(self) -> None:
+        if self.hub.connected_clients <= 0:
+            self._append_log("⚠ 当前没有已连接的手机/平板，请先扫码连接后再推送声音。")
+            return
+        if self.speaker_streamer.is_active:
+            self.speaker_streamer.stop()
+            st = self.speaker_streamer.get_status(include_devices=False)
+            self._apply_speaker_status_ui(st)
+            self.hub.broadcast_to_clients({"type": "speaker_status", **st})
+            self.hub.broadcast_to_clients({"type": "remote_audio_command", "action": "speaker_stop"})
+            self._append_log("🔊 已从电脑端停止平板无线音响")
+        else:
+            dev = self.cfg.wireless_speaker.device_name or str(
+                self.speaker_streamer.get_status(include_devices=False).get("device_name", "")
+            )
+            self.hub.broadcast_to_clients(
+                {
+                    "type": "remote_audio_command",
+                    "action": "speaker_start",
+                    "device_name": dev,
+                }
+            )
+            self._append_log(f"🔊 已通知手机/平板开启无线音响 <- {dev or '默认声源'}")
+
+    def _open_windows_sound_panel(self) -> None:
+        if IS_WINDOWS:
+            try:
+                subprocess.Popen(["control.exe", "mmsys.cpl,,0"])
+                self._append_log("已打开 Windows 声音面板：双击虚拟设备即可改名为「平板音响」，之后按 Win+Ctrl+V 就能直接选中！")
+            except Exception as exc:
+                self._append_log(f"⚠ 无法打开系统声音面板: {exc}")
 
     def _apply_speaker_status_ui(self, st: dict) -> None:
         active = bool(st.get("active", False))
@@ -1066,6 +1161,11 @@ class VibeRemoteDesktopApp:
 
         if self.spk_mute_var.get() != muted:
             self.spk_mute_var.set(muted)
+
+        if active:
+            self.spk_remote_toggle_btn.configure(text="⏹ 停止平板音响", fg_color=ACCENT_RED, hover_color="#DC2626")
+        else:
+            self.spk_remote_toggle_btn.configure(text="▶ 推送到平板", fg_color=ACCENT_BLUE, hover_color="#2563EB")
 
         self.spk_vu_bar.set(max(0.0, min(1.0, level)))
         if active and not muted:

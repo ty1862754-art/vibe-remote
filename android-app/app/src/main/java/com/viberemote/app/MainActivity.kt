@@ -3,6 +3,7 @@ package com.viberemote.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -82,6 +83,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Always route hardware volume keys to Media stream so tablet speaker volume is effortless
+        volumeControlStream = AudioManager.STREAM_MUSIC
         isMultiWindowState.value = isInMultiWindowMode
 
         configStore = ConfigStore(this)
@@ -116,6 +119,11 @@ class MainActivity : ComponentActivity() {
             onSpeakerBinaryPacket = { pkt ->
                 wirelessSpeakerPlayer.enqueueWsPacket(pkt)
             },
+            onRemoteAudioCommand = { action, devName ->
+                runOnUiThread {
+                    handleRemoteAudioCommand(action, devName)
+                }
+            },
         )
 
         val saved = configStore.load()
@@ -147,6 +155,27 @@ class MainActivity : ComponentActivity() {
                 val micLevel by localMicLevelState
                 val speakerLevel by localSpeakerLevelState
                 val micSr by activeMicSampleRateState
+
+                // Mirror PC-side mute toggle onto Android UI & local audio streams immediately
+                LaunchedEffect(serverStatus.virtualMic.muted, serverStatus.wirelessSpeaker.muted) {
+                    val pcMuted = when {
+                        micStreaming && speakerStreaming ->
+                            serverStatus.virtualMic.muted && serverStatus.wirelessSpeaker.muted
+                        speakerStreaming -> serverStatus.wirelessSpeaker.muted
+                        micStreaming -> serverStatus.virtualMic.muted
+                        else -> false
+                    }
+                    if ((micStreaming || speakerStreaming) && pcMuted != audioMuted) {
+                        isAudioMutedState.value = pcMuted
+                        wirelessMicStreamer.isMuted = pcMuted
+                        wirelessSpeakerPlayer.isMuted = pcMuted
+                        if (pcMuted) {
+                            localMicLevelState.floatValue = 0f
+                            localSpeakerLevelState.floatValue = 0f
+                        }
+                        updateForegroundServiceNotification()
+                    }
+                }
 
                 // Re-sync PC virtual mic if Wi-Fi briefly drops & reconnects
                 LaunchedEffect(serverStatus.connectionState, serverStatus.virtualMic.active) {
@@ -352,18 +381,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val cfg = configState.value
-        // In Speaker-only mode, let Android volume keys adjust speaker volume naturally!
-        if (isSpeakerStreamingState.value && !isMicStreamingState.value) {
-            return super.onKeyDown(keyCode, event)
-        }
-        // When wireless mic is active, Volume-Down acts as an instant tactile mute toggle
-        if (isMicStreamingState.value && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            if (event?.repeatCount == 0) {
-                toggleWirelessAudioMute()
-            }
-            return true
-        }
-        if (!cfg.volumeKeyBlindMode) {
+        // Always preserve native hardware volume keys unless user explicitly enables blind-mode
+        // AND is currently on Touchpad-only mode without wireless audio active.
+        val allowBlindVolumeKeys = cfg.volumeKeyBlindMode &&
+            workModeState.value == AppWorkMode.TOUCHPAD &&
+            !isSpeakerStreamingState.value &&
+            !isMicStreamingState.value
+        if (!allowBlindVolumeKeys) {
             return super.onKeyDown(keyCode, event)
         }
         return when (keyCode) {
@@ -387,14 +411,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (isSpeakerStreamingState.value && !isMicStreamingState.value) {
-            return super.onKeyUp(keyCode, event)
-        }
-        if (isMicStreamingState.value && keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            return true
-        }
         val cfg = configState.value
-        if (!cfg.volumeKeyBlindMode) {
+        val allowBlindVolumeKeys = cfg.volumeKeyBlindMode &&
+            workModeState.value == AppWorkMode.TOUCHPAD &&
+            !isSpeakerStreamingState.value &&
+            !isMicStreamingState.value
+        if (!allowBlindVolumeKeys) {
             return super.onKeyUp(keyCode, event)
         }
         return when (keyCode) {
@@ -405,6 +427,40 @@ class MainActivity : ComponentActivity() {
 
             KeyEvent.KEYCODE_VOLUME_UP -> true
             else -> super.onKeyUp(keyCode, event)
+        }
+    }
+
+    private fun handleRemoteAudioCommand(action: String, deviceName: String) {
+        when (action) {
+            "speaker_start" -> {
+                val cur = configState.value
+                val nextRole = if (isMicStreamingState.value) WirelessAudioRole.DUPLEX else WirelessAudioRole.SPEAKER_ONLY
+                val updated = cur.copy(
+                    audioRole = nextRole,
+                    preferredSpeakerDevice = deviceName.ifBlank { cur.preferredSpeakerDevice },
+                )
+                configState.value = updated
+                configStore.save(updated)
+                if (!isSpeakerStreamingState.value) {
+                    startWirelessAudio()
+                }
+            }
+
+            "speaker_stop" -> {
+                if (!isSpeakerStreamingState.value) return
+                if (isMicStreamingState.value) {
+                    // Keep mic running, only stop speaker stream
+                    isSpeakerStreamingState.value = false
+                    localSpeakerLevelState.floatValue = 0f
+                    wirelessSpeakerPlayer.stop()
+                    val updated = configState.value.copy(audioRole = WirelessAudioRole.MIC_ONLY)
+                    configState.value = updated
+                    configStore.save(updated)
+                    updateForegroundServiceNotification()
+                } else {
+                    stopWirelessAudio(silentFeedback = true)
+                }
+            }
         }
     }
 
