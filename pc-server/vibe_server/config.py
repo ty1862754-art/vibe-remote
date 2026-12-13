@@ -104,7 +104,7 @@ class WirelessSpeakerConfig:
     device_name: str = ""
     volume: float = 1.0
     channels: int = 2
-    auto_switch_default_output: bool = True
+    auto_switch_default_output: bool = False
     follow_windows_default_output: bool = False
 
 
@@ -224,7 +224,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             device_name=str(spk_raw.get("device_name", "")).strip(),
             volume=float(spk_raw.get("volume", 1.0)),
             channels=int(spk_raw.get("channels", 2)),
-            auto_switch_default_output=bool(spk_raw.get("auto_switch_default_output", True)),
+            auto_switch_default_output=bool(spk_raw.get("auto_switch_default_output", False)),
             follow_windows_default_output=bool(spk_raw.get("follow_windows_default_output", False)),
         ),
     )

@@ -124,7 +124,6 @@ def list_output_devices() -> list[AudioOutputDevice]:
         hostapi_name = str(hostapis[api_idx]["name"]) if 0 <= api_idx < len(hostapis) else "Unknown"
         prio = HOSTAPI_PRIORITY.get(hostapi_name, 5)
         if prio >= 9:
-            # Skip raw WDM-KS endpoints which often fail to open in shared mode
             continue
         sr = int(round(float(dev.get("default_samplerate", 48000.0) or 48000.0)))
         candidates.append(
@@ -141,7 +140,6 @@ def list_output_devices() -> list[AudioOutputDevice]:
             )
         )
 
-    # Deduplicate by normalized device name keeping the highest-priority host API
     best_by_name: dict[str, tuple[int, AudioOutputDevice]] = {}
     for prio, dev in candidates:
         key = dev.name.lower()
@@ -182,7 +180,7 @@ def find_preferred_device(
 
 
 def resample_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Lightweight linear resampler for real-time voice blocks."""
+    """Lightweight linear resampler for standalone blocks."""
     if src_rate == dst_rate or samples.size == 0:
         return samples
     out_len = max(1, int(round(samples.size * (dst_rate / float(src_rate)))))
@@ -194,7 +192,11 @@ def resample_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.nda
 
 
 class StreamingResampler:
-    """Stateful linear resampler preserving fractional phase across consecutive audio chunks."""
+    """
+    Bounds-safe stateful linear resampler preserving fractional phase across consecutive chunks,
+    with lightweight anti-aliasing low-pass prefiltering when downsampling.
+    Guarantees 0 <= i0 and i0 + 1 < n for every sample rate ratio (16k/44.1k/48k/96k/192k).
+    """
 
     def __init__(self, src_rate: int, dst_rate: int) -> None:
         self.reset(src_rate, dst_rate)
@@ -207,32 +209,59 @@ class StreamingResampler:
         self._step = self.src_rate / float(self.dst_rate)
         self._buf = np.zeros(0, dtype=np.float32)
         self._pos = 0.0
+        self._lp_prev = 0.0
+
+    def _apply_antialias(self, x: np.ndarray) -> np.ndarray:
+        if self.src_rate <= self.dst_rate * 1.15 or x.size == 0:
+            return x
+        # Simple zero-overhead 3-tap binomial low-pass [0.25, 0.5, 0.25] before decimation
+        padded = np.empty(x.size + 2, dtype=np.float32)
+        padded[0] = self._lp_prev
+        padded[1:-1] = x
+        padded[-1] = x[-1]
+        self._lp_prev = float(x[-1])
+        return (0.25 * padded[:-2] + 0.5 * padded[1:-1] + 0.25 * padded[2:]).astype(np.float32)
 
     def process(self, samples: np.ndarray) -> np.ndarray:
         if self.src_rate == self.dst_rate or samples.size == 0:
             return samples
+        src = self._apply_antialias(samples.astype(np.float32, copy=False))
         self._buf = (
-            np.concatenate((self._buf, samples))
+            np.concatenate((self._buf, src))
             if self._buf.size
-            else samples.astype(np.float32, copy=True)
+            else src.astype(np.float32, copy=True)
         )
         n = self._buf.size
         if n < 2:
             return np.zeros(0, dtype=np.float32)
 
-        last = n - 1  # Need buf[i + 1] for linear interpolation
-        count = int(np.floor((last - self._pos) / self._step)) + 1 if self._pos <= last else 0
+        # Strictly require i0 + 1 < n, i.e., idx < n - 1
+        max_valid_idx = float(n - 1) - 1e-9
+        if self._pos >= max_valid_idx:
+            return np.zeros(0, dtype=np.float32)
+
+        count = int(math.floor((max_valid_idx - self._pos) / self._step)) + 1
         if count <= 0:
             return np.zeros(0, dtype=np.float32)
 
         idx = self._pos + np.arange(count, dtype=np.float64) * self._step
+        # Defensive clamp against floating-point rounding at boundary
+        valid_mask = idx < (n - 1)
+        if not np.all(valid_mask):
+            idx = idx[valid_mask]
+            count = idx.size
+            if count == 0:
+                return np.zeros(0, dtype=np.float32)
+
         i0 = idx.astype(np.int64)
         frac = (idx - i0).astype(np.float32)
         out = self._buf[i0] * (1.0 - frac) + self._buf[i0 + 1] * frac
         self._pos += count * self._step
 
-        keep = int(np.floor(self._pos))
+        keep = int(math.floor(self._pos))
         if keep > 0:
+            if keep >= n:
+                keep = n - 1
             self._buf = self._buf[keep:]
             self._pos -= keep
         return out.astype(np.float32)
@@ -263,8 +292,7 @@ def process_pcm16_frame(
 ) -> tuple[np.ndarray, float, float]:
     """
     Convert PCM16 little-endian bytes to float32 mono samples at dst_rate with gain,
-    soft limiting, and optional smooth noise gate.
-    Returns (processed_samples, vu_level_0_to_1, next_gate_gain_state).
+    per-sample knee soft-limiter, and optional smooth noise gate.
     """
     usable_len = len(pcm16_bytes) - (len(pcm16_bytes) % 2)
     if usable_len <= 0:
@@ -284,7 +312,6 @@ def process_pcm16_frame(
     if muted:
         return np.zeros(samples.size, dtype=np.float32), 0.0, gate_gain_state
 
-    # Apply software gain with per-sample knee soft-limiter above 0.92 (leaves normal levels untouched)
     clamped_gain = max(0.0, min(4.0, float(gain)))
     if clamped_gain != 1.0:
         samples = samples * clamped_gain
@@ -302,7 +329,6 @@ def process_pcm16_frame(
     next_gate = 1.0
     if noise_gate_enabled and noise_gate_db > -59.0:
         target_gate = 1.0 if db >= noise_gate_db else 0.0
-        # Fast attack, gentler release so word endings aren't clipped
         alpha = 0.65 if target_gate > gate_gain_state else 0.22
         next_gate = gate_gain_state + alpha * (target_gate - gate_gain_state)
         if next_gate < 0.01:
@@ -315,8 +341,67 @@ def process_pcm16_frame(
     return samples, level, next_gate
 
 
+class SeqReorderQueue:
+    """Small seq±6 reorder window applied BEFORE stateful DSP/resampling."""
+
+    def __init__(self, max_window: int = 6) -> None:
+        self._max_window = max(2, int(max_window))
+        self._pending: dict[int, tuple[bytes, int]] = {}
+        self._expected_seq: int | None = None
+        self.packets_dropped: int = 0
+
+    def reset(self) -> None:
+        self._pending.clear()
+        self._expected_seq = None
+        self.packets_dropped = 0
+
+    def ingest(self, seq: int, pcm16: bytes, sample_rate: int) -> list[tuple[bytes, int]]:
+        seq_u32 = seq & 0xFFFFFFFF
+        if self._expected_seq is None:
+            self._expected_seq = (seq_u32 + 1) & 0xFFFFFFFF
+            return [(pcm16, sample_rate)]
+
+        diff = (seq_u32 - self._expected_seq) & 0xFFFFFFFF
+        # Duplicate or stale packet behind expected cursor
+        if diff > 0x80000000:
+            self.packets_dropped += 1
+            return []
+
+        # Large jump (e.g. client restarted stream) -> flush pending and resync cleanly
+        if diff > 400:
+            self._pending.clear()
+            self._expected_seq = (seq_u32 + 1) & 0xFFFFFFFF
+            return [(pcm16, sample_rate)]
+
+        if seq_u32 not in self._pending:
+            self._pending[seq_u32] = (pcm16, sample_rate)
+
+        ready: list[tuple[bytes, int]] = []
+        # Drain contiguous in-order packets
+        while self._expected_seq in self._pending:
+            ready.append(self._pending.pop(self._expected_seq))
+            self._expected_seq = (self._expected_seq + 1) & 0xFFFFFFFF
+
+        # If pending span exceeds reorder window, advance past missing packet(s)
+        while self._pending:
+            oldest_seq = min(
+                self._pending.keys(),
+                key=lambda k: (k - self._expected_seq) & 0xFFFFFFFF,
+            )
+            gap = (oldest_seq - self._expected_seq) & 0xFFFFFFFF
+            if gap < self._max_window and len(self._pending) < self._max_window:
+                break
+            self.packets_dropped += gap
+            self._expected_seq = oldest_seq
+            while self._expected_seq in self._pending:
+                ready.append(self._pending.pop(self._expected_seq))
+                self._expected_seq = (self._expected_seq + 1) & 0xFFFFFFFF
+
+        return ready
+
+
 class JitterBuffer:
-    """Thread-safe low-latency PCM jitter buffer with drift trimming and smooth underrun fade."""
+    """Thread-safe PCM jitter buffer with sustained-underrun rebuffering and smooth fades."""
 
     def __init__(self, sample_rate: int = 48000, target_ms: int = 40) -> None:
         self._lock = threading.Lock()
@@ -327,6 +412,7 @@ class JitterBuffer:
         self._primed = False
         self._last_sample = 0.0
         self._last_seq: int | None = None
+        self._consecutive_underruns = 0
 
         self.packets_received: int = 0
         self.packets_dropped: int = 0
@@ -347,6 +433,7 @@ class JitterBuffer:
             self._primed = False
             self._last_sample = 0.0
             self._last_seq = None
+            self._consecutive_underruns = 0
             self.packets_received = 0
             self.packets_dropped = 0
             self.underruns = 0
@@ -363,7 +450,6 @@ class JitterBuffer:
         with self._lock:
             if seq is not None:
                 if self._last_seq is not None:
-                    # Signed 32-bit modular diff handles uint32 wraparound cleanly
                     diff = (seq - self._last_seq) & 0xFFFFFFFF
                     if diff == 0 or diff > 0x80000000:
                         self.packets_dropped += 1
@@ -381,8 +467,8 @@ class JitterBuffer:
 
             if not self._primed and self._buffered_samples >= target_samples:
                 self._primed = True
+                self._consecutive_underruns = 0
 
-            # Trim oldest excess samples if Wi-Fi bursts or clock skew push latency too high
             if self._buffered_samples > max_samples:
                 self.overflow_trims += 1
                 while self._buffered_samples > target_samples and self._chunks:
@@ -404,7 +490,6 @@ class JitterBuffer:
                 return out
 
             if self._buffered_samples < frames:
-                # Drain whatever remains and smoothly fade out to avoid an audible click
                 filled = 0
                 while self._chunks and filled < frames:
                     chunk = self._chunks.popleft()
@@ -414,6 +499,10 @@ class JitterBuffer:
                     self._buffered_samples -= chunk.size
                 self._buffered_samples = 0
                 self.underruns += 1
+                self._consecutive_underruns += 1
+                # Short 1-2 block blip resumes fast; sustained underrun (>=3) re-primes cleanly
+                if self._consecutive_underruns >= 3:
+                    self._primed = False
                 if filled > 0:
                     fade_len = min(filled, 64)
                     out[filled - fade_len : filled] *= np.linspace(1.0, 0.0, num=fade_len, dtype=np.float32)
@@ -424,6 +513,7 @@ class JitterBuffer:
                     self._last_sample = 0.0
                 return out
 
+            self._consecutive_underruns = 0
             filled = 0
             while filled < frames and self._chunks:
                 head = self._chunks[0]
@@ -456,11 +546,13 @@ class VirtualMicEngine:
         self._transport = "udp"
         self._owner_client_id: int | None = None
         self._owner_ip: str | None = None
+        self._epoch: int = 0
 
         self._output_samplerate = self.cfg.sample_rate
         self._output_channels = 2
         self._incoming_samplerate = self.cfg.sample_rate
         self._resampler: StreamingResampler | None = None
+        self._reorder = SeqReorderQueue(max_window=6)
         self._selected_device: AudioOutputDevice | None = None
         self._devices: list[AudioOutputDevice] = []
         self._error: str | None = None
@@ -474,11 +566,15 @@ class VirtualMicEngine:
         )
         self.refresh_devices()
 
+    def _enumerate_devices(self) -> list[AudioOutputDevice]:
+        return list_output_devices()
+
     def refresh_devices(self) -> list[AudioOutputDevice]:
         with self._lock:
-            self._devices = list_output_devices()
-            chosen = find_preferred_device(self._devices, self.cfg.device_name)
-            self._selected_device = chosen
+            self._devices = self._enumerate_devices()
+            # Never overwrite the active hardware stream's selected device during a refresh
+            if not self._active:
+                self._selected_device = find_preferred_device(self._devices, self.cfg.device_name)
             return list(self._devices)
 
     @property
@@ -491,27 +587,39 @@ class VirtualMicEngine:
         with self._lock:
             return any(d.is_virtual_cable for d in self._devices)
 
-    def select_device(self, device_name: str) -> bool:
+    def select_device(self, device_name: str, *, exclude_device_name: str = "") -> bool:
         with self._lock:
+            devices = self._enumerate_devices()
+            chosen = find_preferred_device(devices, device_name)
+            if chosen is None:
+                self._error = f"未找到音频输出设备: {device_name}"
+                return False
+            if exclude_device_name:
+                from .audio_stream import devices_share_same_endpoint
+
+                if devices_share_same_endpoint(chosen.name, exclude_device_name):
+                    self._error = f"冲突拦截：不能切换到与音响回采相同的设备「{chosen.name}」"
+                    return False
+
+            self._devices = devices
             self.cfg.device_name = device_name.strip()
-            self._devices = list_output_devices()
-            chosen = find_preferred_device(self._devices, self.cfg.device_name)
-            self._selected_device = chosen
             was_active = self._active
             incoming_sr = self._incoming_samplerate
             owner = self._owner_client_id
             owner_ip = self._owner_ip
             transport = self._transport
-        if was_active:
-            self.stop()
-            return self.start(
-                sample_rate=incoming_sr,
-                device_name=device_name,
-                transport=transport,
-                owner_client_id=owner,
-                owner_ip=owner_ip,
-            )
-        return chosen is not None
+            if not was_active:
+                self._selected_device = chosen
+                return True
+
+        return self.start(
+            sample_rate=incoming_sr,
+            device_name=device_name,
+            transport=transport,
+            owner_client_id=owner,
+            owner_ip=owner_ip,
+            exclude_device_name=exclude_device_name,
+        )
 
     def set_muted(self, muted: bool) -> None:
         with self._lock:
@@ -543,119 +651,156 @@ class VirtualMicEngine:
         transport: str = "udp",
         owner_client_id: int | None = None,
         owner_ip: str | None = None,
+        exclude_device_name: str = "",
     ) -> bool:
+        # Prepare & validate candidate BEFORE mutating any existing active session (atomic start)
+        devices = self._enumerate_devices()
+        target_name = (device_name.strip() if device_name and device_name.strip() else self.cfg.device_name)
+        chosen = find_preferred_device(devices, target_name)
+        if chosen is None:
+            with self._lock:
+                self._devices = devices
+                self._error = "未检测到虚拟声卡（请先在电脑安装免费 VB-Cable）"
+            return False
+
+        if exclude_device_name:
+            from .audio_stream import devices_share_same_endpoint
+
+            if devices_share_same_endpoint(chosen.name, exclude_device_name):
+                with self._lock:
+                    self._devices = devices
+                    self._error = (
+                        f"冲突拦截：麦克风输出「{chosen.name}」与电脑音响回采设备相同，"
+                        "同时开启会产生回声/啸叫，请切换不同设备。"
+                    )
+                return False
+
+        try:
+            import sounddevice as sd
+        except Exception as exc:
+            with self._lock:
+                self._error = f"音频输出组件 sounddevice 加载失败: {exc}"
+            return False
+
+        incoming_sr = max(8000, int(sample_rate or 48000))
+        target_sr = chosen.default_samplerate or 48000
+        target_channels = 2 if chosen.max_output_channels >= 2 else 1
+
+        new_jitter = JitterBuffer(sample_rate=target_sr, target_ms=self.cfg.jitter_buffer_ms)
+
+        def audio_callback(outdata: np.ndarray, frames: int, _time_info, _status) -> None:
+            mono = new_jitter.pop(frames)
+            if outdata.shape[1] == 1:
+                outdata[:, 0] = mono
+            else:
+                outdata[:, 0] = mono
+                outdata[:, 1] = mono
+
+        open_attempts = [
+            (chosen.id, target_sr, target_channels),
+            (chosen.id, 48000, target_channels),
+            (chosen.id, 44100, target_channels),
+            (chosen.id, target_sr, 1),
+        ]
+        opened_stream = None
+        opened_sr = target_sr
+        opened_ch = target_channels
+        last_exc: Exception | None = None
+        for dev_id, sr, ch in open_attempts:
+            try:
+                new_jitter.configure(sample_rate=sr, target_ms=self.cfg.jitter_buffer_ms)
+                stream = sd.OutputStream(
+                    device=dev_id,
+                    samplerate=sr,
+                    channels=ch,
+                    dtype="float32",
+                    blocksize=max(128, int(round(sr * 0.01))),
+                    latency="low",
+                    callback=audio_callback,
+                )
+                stream.start()
+                opened_stream = stream
+                opened_sr = sr
+                opened_ch = ch
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if opened_stream is None:
+            with self._lock:
+                self._error = f"无法打开音频设备 {chosen.name}: {last_exc}"
+            logger.warning("打开虚拟麦克风输出设备失败: %s", last_exc)
+            return False
+
+        # Atomically swap new active session in, then release old stream outside lock
+        old_stream = None
         with self._lock:
+            old_stream = self._stream
+            self._devices = devices
             if device_name is not None and device_name.strip():
                 self.cfg.device_name = device_name.strip()
-
-            self._devices = list_output_devices()
-            chosen = find_preferred_device(self._devices, self.cfg.device_name)
             self._selected_device = chosen
-            self._incoming_samplerate = max(8000, int(sample_rate or 48000))
+            self._stream = opened_stream
+            self._jitter = new_jitter
+            self._output_samplerate = opened_sr
+            self._output_channels = opened_ch
+            self._incoming_samplerate = incoming_sr
+            self._resampler = StreamingResampler(incoming_sr, opened_sr)
+            self._reorder.reset()
             self._transport = transport if transport in ("udp", "ws") else "udp"
             self._owner_client_id = owner_client_id
             self._owner_ip = owner_ip.strip() if owner_ip else None
+            self._epoch = (self._epoch + 1) & 0xFFFF or 1
+            self._active = True
             self._error = None
+            self._last_packet_ts = time.monotonic()
 
-            if chosen is None:
-                self._error = "未检测到虚拟声卡（请安装 VB-Cable，或在电脑端「无线麦克风」页手动选择输出设备）"
-                self._active = False
-                return False
-
-            self._close_stream_locked()
-            self._jitter.reset()
-
+        if old_stream is not None:
             try:
-                import sounddevice as sd
-            except Exception as exc:
-                self._error = f"音频输出组件 sounddevice 加载失败: {exc}"
-                self._active = False
-                return False
+                old_stream.stop()
+            except Exception:
+                pass
+            try:
+                old_stream.close()
+            except Exception:
+                pass
 
-            # Prefer the output device's native sample rate and stereo layout (WASAPI shared-mode safe)
-            target_sr = chosen.default_samplerate or 48000
-            target_channels = 2 if chosen.max_output_channels >= 2 else 1
-            blocksize = max(128, int(round(target_sr * 0.01)))  # 10ms callback block
+        logger.info(
+            "无线麦克风已启动 (epoch=%d) -> 设备: %s (%s, %dHz, %dch)",
+            self._epoch,
+            chosen.name,
+            chosen.hostapi,
+            opened_sr,
+            opened_ch,
+        )
+        return True
 
-            self._output_samplerate = target_sr
-            self._output_channels = target_channels
-            self._jitter.configure(sample_rate=target_sr, target_ms=self.cfg.jitter_buffer_ms)
-
-            def audio_callback(outdata: np.ndarray, frames: int, _time_info, _status) -> None:
-                mono = self._jitter.pop(frames)
-                if outdata.shape[1] == 1:
-                    outdata[:, 0] = mono
-                else:
-                    outdata[:, 0] = mono
-                    outdata[:, 1] = mono
-
-            open_attempts = [
-                (chosen.id, target_sr, target_channels),
-                (chosen.id, 48000, target_channels),
-                (chosen.id, 44100, target_channels),
-                (chosen.id, target_sr, 1),
-            ]
-            last_exc: Exception | None = None
-            for dev_id, sr, ch in open_attempts:
-                try:
-                    self._output_samplerate = sr
-                    self._output_channels = ch
-                    self._resampler = StreamingResampler(self._incoming_samplerate, sr)
-                    self._jitter.configure(sample_rate=sr, target_ms=self.cfg.jitter_buffer_ms)
-                    stream = sd.OutputStream(
-                        device=dev_id,
-                        samplerate=sr,
-                        channels=ch,
-                        dtype="float32",
-                        blocksize=max(128, int(round(sr * 0.01))),
-                        latency="low",
-                        callback=audio_callback,
-                    )
-                    stream.start()
-                    self._stream = stream
-                    self._active = True
-                    self._last_packet_ts = time.monotonic()
-                    logger.info(
-                        "无线麦克风已启动 -> 设备: %s (%s, %dHz, %dch, 缓冲 %dms)",
-                        chosen.name,
-                        chosen.hostapi,
-                        sr,
-                        ch,
-                        self.cfg.jitter_buffer_ms,
-                    )
-                    return True
-                except Exception as exc:
-                    last_exc = exc
-
-            self._error = f"无法打开音频设备 {chosen.name}: {last_exc}"
-            logger.warning("打开虚拟麦克风输出设备失败: %s", self._error)
-            self._active = False
-            return False
-
-    def stop(self, *, only_if_owner: int | None = None) -> None:
+    def stop(self, *, only_if_owner: int | None = None) -> bool:
+        old_stream = None
         with self._lock:
             if only_if_owner is not None and self._owner_client_id != only_if_owner:
-                return
-            self._close_stream_locked()
+                return False
+            was_active = self._active
+            old_stream = self._stream
+            self._stream = None
             self._active = False
             self._owner_client_id = None
             self._owner_ip = None
             self._resampler = None
+            self._reorder.reset()
             self._level = 0.0
             self._jitter.reset()
 
-    def _close_stream_locked(self) -> None:
-        if self._stream is not None:
+        if old_stream is not None:
             try:
-                self._stream.stop()
+                old_stream.stop()
             except Exception:
                 pass
             try:
-                self._stream.close()
+                old_stream.close()
             except Exception:
                 pass
-            self._stream = None
-        self._resampler = None
+        return was_active
 
     def push_pcm16(
         self,
@@ -676,41 +821,53 @@ class VirtualMicEngine:
             ng_db = self.cfg.noise_gate_db
             gate_state = self._gate_state
             resampler = self._resampler
+            jitter = self._jitter
 
         with self._dsp_lock:
-            samples, level, next_gate = process_pcm16_frame(
-                pcm16_bytes,
-                src_rate=sample_rate or 48000,
-                dst_rate=dst_rate,
-                muted=muted,
-                gain=gain,
-                noise_gate_enabled=ng_enabled,
-                noise_gate_db=ng_db,
-                gate_gain_state=gate_state,
-                resampler=resampler,
-            )
-        if samples.size == 0:
-            return
+            if seq is not None:
+                ordered_frames = self._reorder.ingest(seq, pcm16_bytes, sample_rate or 48000)
+            else:
+                ordered_frames = [(pcm16_bytes, sample_rate or 48000)]
 
-        accepted = self._jitter.push(samples, seq=seq)
-        if accepted:
+            last_level = 0.0
+            pushed_any = False
+            for frame_bytes, frame_sr in ordered_frames:
+                samples, level, gate_state = process_pcm16_frame(
+                    frame_bytes,
+                    src_rate=frame_sr,
+                    dst_rate=dst_rate,
+                    muted=muted,
+                    gain=gain,
+                    noise_gate_enabled=ng_enabled,
+                    noise_gate_db=ng_db,
+                    gate_gain_state=gate_state,
+                    resampler=resampler,
+                )
+                if samples.size > 0:
+                    jitter.push(samples, seq=None)
+                    last_level = level
+                    pushed_any = True
+
+        if pushed_any:
             with self._lock:
-                self._gate_state = next_gate
-                self._level = level
+                self._gate_state = gate_state
+                self._level = last_level
                 self._last_packet_ts = time.monotonic()
 
     def get_status(self, include_devices: bool = False) -> dict:
         with self._lock:
-            # Decay VU level smoothly to 0 if no packets arrived recently
             level = self._level
             if not self._active or self._muted or (time.monotonic() - self._last_packet_ts) > 0.35:
                 level = 0.0
             dev = self._selected_device
+            vb_strict = any("cable input" in d.name.lower() or "vb-audio" in d.name.lower() for d in self._devices)
             payload = {
                 "active": self._active,
                 "muted": self._muted,
+                "epoch": self._epoch,
                 "transport": self._transport,
                 "vb_cable_installed": any(d.is_virtual_cable for d in self._devices),
+                "vb_cable_exact": vb_strict,
                 "device_name": dev.name if dev else "",
                 "device_hostapi": dev.hostapi if dev else "",
                 "device_is_virtual_cable": dev.is_virtual_cable if dev else False,
@@ -722,7 +879,7 @@ class VirtualMicEngine:
                 "level": round(level, 3),
                 "buffer_ms": round(self._jitter.buffered_ms, 1),
                 "packets_received": self._jitter.packets_received,
-                "packets_dropped": self._jitter.packets_dropped,
+                "packets_dropped": self._jitter.packets_dropped + self._reorder.packets_dropped,
                 "underruns": self._jitter.underruns,
                 "error": self._error,
             }

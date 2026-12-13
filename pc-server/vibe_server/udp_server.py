@@ -55,7 +55,7 @@ class VibeUdpProtocol(asyncio.DatagramProtocol):
             if parsed.token != self.cfg.server.token:
                 return
             if self.speaker_streamer is not None and self.speaker_streamer.is_active:
-                self.speaker_streamer.update_udp_target(addr)
+                self.speaker_streamer.update_udp_target(addr, stream_epoch=parsed.stream_epoch)
             return
 
         if isinstance(parsed, UdpMicPacket):

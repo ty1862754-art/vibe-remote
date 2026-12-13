@@ -180,7 +180,7 @@ def _create_mm_enumerator() -> ctypes.c_void_p | None:
     return enum_ptr
 
 
-def get_default_render_endpoint() -> RenderEndpoint | None:
+def get_default_render_endpoint(role: int = ROLE_CONSOLE) -> RenderEndpoint | None:
     if not IS_WINDOWS:
         return None
     with _ComScope():
@@ -197,7 +197,7 @@ def get_default_render_endpoint() -> RenderEndpoint | None:
                 ctypes.c_uint32,
                 ctypes.POINTER(ctypes.c_void_p),
             )
-            if get_default(enum_ptr, E_RENDER, ROLE_CONSOLE, ctypes.byref(dev_ptr)) != 0 or not dev_ptr.value:
+            if get_default(enum_ptr, E_RENDER, role, ctypes.byref(dev_ptr)) != 0 or not dev_ptr.value:
                 return None
             try:
                 info = _read_endpoint_info(dev_ptr)
@@ -208,6 +208,16 @@ def get_default_render_endpoint() -> RenderEndpoint | None:
                 _com_release(dev_ptr)
         finally:
             _com_release(enum_ptr)
+
+
+def get_default_render_endpoints_by_role() -> dict[int, RenderEndpoint]:
+    """Snapshot each Windows audio role independently so restore never clobbers comms headset."""
+    out: dict[int, RenderEndpoint] = {}
+    for role in (ROLE_CONSOLE, ROLE_MULTIMEDIA, ROLE_COMMUNICATIONS):
+        ep = get_default_render_endpoint(role=role)
+        if ep is not None:
+            out[role] = ep
+    return out
 
 
 def list_render_endpoints() -> list[RenderEndpoint]:
@@ -302,8 +312,11 @@ def find_render_endpoint_by_name(target_name: str) -> RenderEndpoint | None:
     return None
 
 
-def set_default_render_endpoint(device_id: str) -> bool:
-    """Switch Windows default playback device across all roles (no admin privileges required)."""
+def set_default_render_endpoint(
+    device_id: str,
+    roles: tuple[int, ...] = (ROLE_CONSOLE, ROLE_MULTIMEDIA),
+) -> bool:
+    """Switch Windows default playback device for specified roles (leaves communications intact by default)."""
     if not IS_WINDOWS or not device_id:
         return False
     ole32 = ctypes.windll.ole32
@@ -324,7 +337,7 @@ def set_default_render_endpoint(device_id: str) -> bool:
                     policy_ptr, vtable_idx, ctypes.c_long, ctypes.c_wchar_p, ctypes.c_uint32
                 )
                 ok_any = False
-                for role in (ROLE_CONSOLE, ROLE_MULTIMEDIA, ROLE_COMMUNICATIONS):
+                for role in roles:
                     res = set_default(policy_ptr, device_id, role)
                     if res == 0:
                         ok_any = True
@@ -335,3 +348,11 @@ def set_default_render_endpoint(device_id: str) -> bool:
             finally:
                 _com_release(policy_ptr)
     return False
+
+
+def restore_default_render_endpoints(saved_by_role: dict[int, RenderEndpoint]) -> bool:
+    ok_any = False
+    for role, ep in saved_by_role.items():
+        if set_default_render_endpoint(ep.device_id, roles=(role,)):
+            ok_any = True
+    return ok_any

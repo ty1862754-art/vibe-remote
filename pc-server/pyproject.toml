@@ -1,6 +1,6 @@
 [project]
 name = "vibe-remote-server"
-version = "1.0.0"
+version = "1.1.0"
 description = "Windows PC desktop app for VibeRemote: low-latency Wi-Fi touchpad, shortcut macros, local SenseVoice ASR, and iOS PWA"
 requires-python = ">=3.11"
 dependencies = [

@@ -130,7 +130,7 @@ class MicStreamService : Service() {
             ACTION_TOGGLE_MUTE -> {
                 MicRuntimeBridge.setAutoMutedByScreenOff(false)
                 MicRuntimeBridge.onNotificationToggleMute?.invoke()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_UPDATE -> {
                 isMuted = intent.getBooleanExtra(EXTRA_MUTED, isMuted)
@@ -138,7 +138,7 @@ class MicStreamService : Service() {
                 enableSpeaker = intent.getBooleanExtra(EXTRA_ENABLE_SPEAKER, enableSpeaker)
                 targetDeviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty().ifBlank { targetDeviceName }
                 updateNotification()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             else -> {
                 isMuted = intent?.getBooleanExtra(EXTRA_MUTED, false) ?: false
@@ -146,19 +146,23 @@ class MicStreamService : Service() {
                 enableSpeaker = intent?.getBooleanExtra(EXTRA_ENABLE_SPEAKER, false) ?: false
                 targetDeviceName = intent?.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
                 val notification = buildNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val fgsType = when {
-                        enableMic && enableSpeaker ->
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                        enableSpeaker -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                        else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val fgsType = when {
+                            enableMic && enableSpeaker ->
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                            enableSpeaker -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                            else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        }
+                        startForeground(NOTIFICATION_ID, notification, fgsType)
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
                     }
-                    startForeground(NOTIFICATION_ID, notification, fgsType)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                }.onFailure {
+                    stopSelf()
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }
@@ -300,7 +304,7 @@ class MicStreamService : Service() {
             deviceName: String,
             enableMic: Boolean = true,
             enableSpeaker: Boolean = false,
-        ) {
+        ): Boolean {
             val intent = Intent(context, MicStreamService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_MUTED, muted)
@@ -308,7 +312,10 @@ class MicStreamService : Service() {
                 putExtra(EXTRA_ENABLE_MIC, enableMic)
                 putExtra(EXTRA_ENABLE_SPEAKER, enableSpeaker)
             }
-            ContextCompat.startForegroundService(context, intent)
+            return runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            }.getOrDefault(false)
         }
 
         fun update(

@@ -111,7 +111,8 @@ def create_app(
     speaker = speaker_streamer or SystemAudioStreamer(app_cfg.wireless_speaker)
     standalone_overlay = StatusOverlay(enabled=app_cfg.server.enable_overlay and not gui_mode)
     active_clients = {"count": 0}
-    connected_ws: set[WebSocket] = set()
+    connected_ws: dict[int, WebSocket] = {}
+    bg_tasks: set[asyncio.Task] = set()
     event_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
 
     def broadcast_json_threadsafe(payload: dict) -> None:
@@ -120,7 +121,7 @@ def create_app(
             return
 
         async def _send_all() -> None:
-            for client_ws in list(connected_ws):
+            for client_ws in list(connected_ws.values()):
                 try:
                     await client_ws.send_json(payload)
                 except Exception:
@@ -198,11 +199,8 @@ def create_app(
                     elif not matched and speaker.is_active:
                         if state_hub is not None:
                             state_hub.push_log(f"🔊 系统声音输出已切回「{ep.friendly_name}」，自动停止平板音响")
-                        # Clear saved default endpoint so stop() doesn't override the user's Win+Ctrl+V selection
-                        with speaker._lock:
-                            speaker._saved_default_endpoint = None
-                            speaker._switched_default_output = False
-                        speaker.stop()
+                        speaker.clear_saved_default_output()
+                        await asyncio.to_thread(speaker.stop)
                         st = speaker.get_status(include_devices=False)
                         if state_hub is not None:
                             state_hub.set_speaker(st)
@@ -464,34 +462,21 @@ a {{ color:#60a5fa; }}
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(default="")) -> None:
         if token != app_cfg.server.token:
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid pairing token")
             return
 
         await ws.accept()
-        connected_ws.add(ws)
         client_host = ws.client.host if ws.client else "unknown"
+        client_id = id(ws)
+        loop = asyncio.get_running_loop()
+        connected_ws[client_id] = ws
         active_clients["count"] += 1
         logger.info("手机客户端已连接: %s", client_host)
         if state_hub is not None:
             state_hub.set_clients(active_clients["count"], client_host)
             state_hub.push_log(f"📱 手机已连接 ({client_host})")
 
-        await ws.send_json(
-            {
-                "type": "hello",
-                "version": __version__,
-                "asr_ready": asr_engine.is_ready,
-                "asr_error": asr_engine.load_error,
-                "asr_engine": "sensevoice",
-                "llm_polish_enabled": app_cfg.llm_polish.is_available,
-                "udp_port": app_cfg.server.udp_port,
-                "virtual_mic": vmic.get_status(include_devices=True),
-                "wireless_speaker": speaker.get_status(include_devices=True),
-            }
-        )
-
-        client_id = id(ws)
-        loop = asyncio.get_running_loop()
         audio_buf = bytearray()
         audio_active = False
         audio_sample_rate = 16000
@@ -505,7 +490,7 @@ a {{ color:#60a5fa; }}
         mic_telemetry_task: asyncio.Task | None = None
 
         speaker_telemetry_task: asyncio.Task | None = None
-        speaker_ws_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=24)
+        speaker_ws_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=16)
         speaker_ws_sender_task: asyncio.Task | None = None
 
         async def cancel_speaker_tasks() -> None:
@@ -525,11 +510,27 @@ a {{ color:#60a5fa; }}
                 except asyncio.QueueEmpty:
                     break
 
+        def notify_other_peers(payload: dict, *, exclude_self: bool = True) -> None:
+            async def _send_one(peer_ws: WebSocket) -> None:
+                try:
+                    await asyncio.wait_for(peer_ws.send_json(payload), timeout=1.5)
+                except Exception:
+                    pass
+
+            for peer_id, peer in list(connected_ws.items()):
+                if exclude_self and peer_id == client_id:
+                    continue
+                task = loop.create_task(_send_one(peer))
+                bg_tasks.add(task)
+                task.add_done_callback(bg_tasks.discard)
+
         async def push_speaker_status(include_devices: bool = False) -> None:
             st = speaker.get_status(include_devices=include_devices)
             if state_hub is not None:
                 state_hub.set_speaker(st)
-            await ws.send_json({"type": "speaker_status", **st})
+            payload = {"type": "speaker_status", **st}
+            await ws.send_json(payload)
+            notify_other_peers(payload, exclude_self=True)
 
         def enqueue_speaker_ws_packet(pkt: bytes) -> None:
             def _put() -> None:
@@ -595,7 +596,9 @@ a {{ color:#60a5fa; }}
             st = vmic.get_status(include_devices=include_devices)
             if state_hub is not None:
                 state_hub.set_mic(st)
-            await ws.send_json({"type": "mic_status", **st})
+            payload = {"type": "mic_status", **st}
+            await ws.send_json(payload)
+            notify_other_peers(payload, exclude_self=True)
 
         async def run_mic_telemetry_loop() -> None:
             try:
@@ -664,6 +667,19 @@ a {{ color:#60a5fa; }}
                 logger.debug("partial ASR preview skipped: %s", exc)
 
         try:
+            await ws.send_json(
+                {
+                    "type": "hello",
+                    "version": __version__,
+                    "asr_ready": asr_engine.is_ready,
+                    "asr_error": asr_engine.load_error,
+                    "asr_engine": "sensevoice",
+                    "llm_polish_enabled": app_cfg.llm_polish.is_available,
+                    "udp_port": app_cfg.server.udp_port,
+                    "virtual_mic": vmic.get_status(include_devices=True),
+                    "wireless_speaker": speaker.get_status(include_devices=True),
+                }
+            )
             while True:
                 msg = await ws.receive()
                 if msg["type"] == "websocket.disconnect":
@@ -746,23 +762,11 @@ a {{ color:#60a5fa; }}
                     if "jitter_buffer_ms" in data:
                         vmic.set_jitter_buffer_ms(int(data["jitter_buffer_ms"]))
                     dev_name = str(data.get("device_name", "")).strip() or None
-                    # Interlock: prevent virtual mic from writing into the exact endpoint speaker is capturing
-                    if speaker.is_active:
-                        spk_dev_name = speaker.get_status(include_devices=False).get("device_name", "")
-                        cand_mic = dev_name or vmic.get_status(include_devices=False).get("device_name", "")
-                        if spk_dev_name and cand_mic and devices_share_same_endpoint(cand_mic, spk_dev_name):
-                            err_msg = (
-                                f"冲突拦截：麦克风输出「{cand_mic}」与无线音响回采声源「{spk_dev_name}」为同一设备，"
-                                "同时开启会产生自采自播回声/啸叫。请切换不同设备或安装第二条虚拟声卡。"
-                            )
-                            show_overlay("error", f"⚠ {err_msg}", auto_hide_ms=3500)
-                            if state_hub is not None:
-                                state_hub.push_log(f"⚠ {err_msg}")
-                            st_err = vmic.get_status(include_devices=True)
-                            st_err["error"] = err_msg
-                            await ws.send_json({"type": "mic_status", **st_err})
-                            continue
-
+                    exclude_spk_dev = (
+                        str(speaker.get_status(include_devices=False).get("device_name", ""))
+                        if speaker.is_active
+                        else ""
+                    )
                     ok = await asyncio.to_thread(
                         vmic.start,
                         sample_rate=mic_sample_rate,
@@ -770,6 +774,7 @@ a {{ color:#60a5fa; }}
                         transport=transport,
                         owner_client_id=client_id,
                         owner_ip=client_host if client_host != "unknown" else None,
+                        exclude_device_name=exclude_spk_dev,
                     )
                     mic_ws_active = bool(ok and transport == "ws")
                     st = vmic.get_status(include_devices=True)
@@ -788,7 +793,7 @@ a {{ color:#60a5fa; }}
                 elif msg_type == "mic_stop":
                     mic_ws_active = False
                     await cancel_mic_telemetry()
-                    vmic.stop(only_if_owner=client_id)
+                    await asyncio.to_thread(vmic.stop, only_if_owner=client_id)
                     if state_hub is not None:
                         state_hub.push_log("🎙 无线麦克风已关闭")
                     await push_mic_status(include_devices=False)
@@ -805,7 +810,16 @@ a {{ color:#60a5fa; }}
                     if "jitter_buffer_ms" in data:
                         vmic.set_jitter_buffer_ms(int(data["jitter_buffer_ms"]))
                     if "device_name" in data:
-                        await asyncio.to_thread(vmic.select_device, str(data["device_name"]))
+                        exclude_spk = (
+                            str(speaker.get_status(include_devices=False).get("device_name", ""))
+                            if speaker.is_active
+                            else ""
+                        )
+                        await asyncio.to_thread(
+                            vmic.select_device,
+                            str(data["device_name"]),
+                            exclude_device_name=exclude_spk,
+                        )
                     await push_mic_status(include_devices="device_name" in data)
                 elif msg_type == "mic_devices":
                     await asyncio.to_thread(vmic.refresh_devices)
@@ -860,7 +874,7 @@ a {{ color:#60a5fa; }}
                     await push_speaker_status(include_devices=True)
                 elif msg_type == "speaker_stop":
                     await cancel_speaker_tasks()
-                    speaker.stop(only_if_owner=client_id)
+                    await asyncio.to_thread(speaker.stop, only_if_owner=client_id)
                     if state_hub is not None:
                         state_hub.push_log("🔊 无线音响已关闭")
                     await push_speaker_status(include_devices=False)
@@ -874,16 +888,16 @@ a {{ color:#60a5fa; }}
                     if "auto_switch_default_output" in data:
                         speaker.set_auto_switch_default_output(bool(data["auto_switch_default_output"]))
                     if "device_name" in data:
-                        new_spk_dev = str(data["device_name"])
-                        if vmic.is_active and devices_share_same_endpoint(
-                            str(vmic.get_status(include_devices=False).get("device_name", "")),
-                            new_spk_dev,
-                        ):
-                            st_err = speaker.get_status(include_devices=True)
-                            st_err["error"] = "冲突拦截：不能切换到与正在运行的麦克风相同的虚拟声卡"
-                            await ws.send_json({"type": "speaker_status", **st_err})
-                            continue
-                        await asyncio.to_thread(speaker.select_device, new_spk_dev)
+                        exclude_mic = (
+                            str(vmic.get_status(include_devices=False).get("device_name", ""))
+                            if vmic.is_active
+                            else ""
+                        )
+                        await asyncio.to_thread(
+                            speaker.select_device,
+                            str(data["device_name"]),
+                            exclude_device_name=exclude_mic,
+                        )
                     await push_speaker_status(include_devices="device_name" in data)
                 elif msg_type == "speaker_devices":
                     await asyncio.to_thread(speaker.refresh_devices)
@@ -999,17 +1013,25 @@ a {{ color:#60a5fa; }}
         except WebSocketDisconnect:
             pass
         finally:
-            connected_ws.discard(ws)
+            connected_ws.pop(client_id, None)
             audio_active = False
             mic_ws_active = False
-            await cancel_partial_task()
-            await cancel_mic_telemetry()
-            await cancel_speaker_tasks()
-            vmic.stop(only_if_owner=client_id)
-            speaker.stop(only_if_owner=client_id)
+            for bg_t in (partial_task, mic_telemetry_task, speaker_telemetry_task, speaker_ws_sender_task):
+                if bg_t is not None and not bg_t.done():
+                    bg_t.cancel()
+            # Perform hardware stop & peer notification synchronously (no cancellation points)
+            # so abrupt disconnects or task cancellation can never leak active streams or counts.
+            mic_stopped = vmic.stop(only_if_owner=client_id)
+            spk_stopped = speaker.stop(only_if_owner=client_id)
+            mic_st = vmic.get_status(include_devices=False)
+            spk_st = speaker.get_status(include_devices=False)
             if state_hub is not None:
-                state_hub.set_mic(vmic.get_status(include_devices=False))
-                state_hub.set_speaker(speaker.get_status(include_devices=False))
+                state_hub.set_mic(mic_st)
+                state_hub.set_speaker(spk_st)
+            if mic_stopped:
+                notify_other_peers({"type": "mic_status", **mic_st}, exclude_self=True)
+            if spk_stopped:
+                notify_other_peers({"type": "speaker_status", **spk_st}, exclude_self=True)
             hide_overlay()
             active_clients["count"] = max(0, active_clients["count"] - 1)
             logger.info("手机客户端已断开: %s", client_host)

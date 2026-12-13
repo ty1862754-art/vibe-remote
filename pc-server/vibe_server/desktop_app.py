@@ -967,10 +967,22 @@ class VibeRemoteDesktopApp:
     def _on_select_mic_device(self, choice: str) -> None:
         if choice.startswith("（"):
             return
-        self.virtual_mic.select_device(choice)
-        self.cfg.virtual_mic.device_name = choice
-        self._append_log(f"🎙 已切换无线麦克风输出设备: {choice}")
+        exclude_spk = (
+            str(self.speaker_streamer.get_status(include_devices=False).get("device_name", ""))
+            if self.speaker_streamer.is_active
+            else ""
+        )
+        ok = self.virtual_mic.select_device(choice, exclude_device_name=exclude_spk)
         st = self.virtual_mic.get_status(include_devices=True)
+        if ok:
+            self.cfg.virtual_mic.device_name = choice
+            self._append_log(f"🎙 已切换无线麦克风输出设备: {choice}")
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        else:
+            self._append_log(f"⚠ {st.get('error') or '切换设备失败'}")
         self._apply_mic_status_ui(st)
         self.hub.broadcast_to_clients({"type": "mic_status", **st})
 
@@ -1075,10 +1087,22 @@ class VibeRemoteDesktopApp:
     def _on_select_speaker_device(self, choice: str) -> None:
         if choice.startswith("（"):
             return
-        self.speaker_streamer.select_device(choice)
-        self.cfg.wireless_speaker.device_name = choice
-        self._append_log(f"🔊 已切换无线音响回采声源: {choice}")
+        exclude_mic = (
+            str(self.virtual_mic.get_status(include_devices=False).get("device_name", ""))
+            if self.virtual_mic.is_active
+            else ""
+        )
+        ok = self.speaker_streamer.select_device(choice, exclude_device_name=exclude_mic)
         st = self.speaker_streamer.get_status(include_devices=True)
+        if ok:
+            self.cfg.wireless_speaker.device_name = choice
+            self._append_log(f"🔊 已切换无线音响回采声源: {choice}")
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        else:
+            self._append_log(f"⚠ {st.get('error') or '切换回采声源失败'}")
         self._apply_speaker_status_ui(st)
         self.hub.broadcast_to_clients({"type": "speaker_status", **st})
 
@@ -1120,11 +1144,12 @@ class VibeRemoteDesktopApp:
             self._append_log("⚠ 当前没有已连接的手机/平板，请先扫码连接后再推送声音。")
             return
         if self.speaker_streamer.is_active:
+            # Tell remote client to stop BEFORE stopping PC stream so nothing races to restart it
+            self.hub.broadcast_to_clients({"type": "remote_audio_command", "action": "speaker_stop"})
             self.speaker_streamer.stop()
             st = self.speaker_streamer.get_status(include_devices=False)
             self._apply_speaker_status_ui(st)
             self.hub.broadcast_to_clients({"type": "speaker_status", **st})
-            self.hub.broadcast_to_clients({"type": "remote_audio_command", "action": "speaker_stop"})
             self._append_log("🔊 已从电脑端停止平板无线音响")
         else:
             dev = self.cfg.wireless_speaker.device_name or str(

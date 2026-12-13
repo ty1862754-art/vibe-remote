@@ -13,16 +13,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.log10
 import kotlin.math.sqrt
+
+private data class MicOutboundFrame(
+    val pcm: ByteArray,
+    val sampleRate: Int,
+    val seq: Int,
+)
 
 class WirelessMicStreamer(
     private val scope: CoroutineScope,
 ) {
     private var recorder: AudioRecord? = null
     private var readJob: Job? = null
+    private var sendJob: Job? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var echoCanceler: AcousticEchoCanceler? = null
+    private val txQueue = LinkedBlockingQueue<MicOutboundFrame>(24)
 
     @Volatile
     var isStreaming: Boolean = false
@@ -44,76 +54,93 @@ class WirelessMicStreamer(
     ): Int? {
         if (isStreaming) return activeSampleRate
 
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-
-        val candidateRates = listOf(48000, 44100, 16000)
-        var initializedRecorder: AudioRecord? = null
-        var chosenRate = 48000
-
-        for (sr in candidateRates) {
-            val minBuf = AudioRecord.getMinBufferSize(sr, channelConfig, audioFormat)
-            if (minBuf <= 0) continue
-            val frameBytes = (sr / 100) * 2 // 10ms mono PCM16
-            val bufSize = maxOf(minBuf * 2, frameBytes * 8)
-            val rec = createRecorder(profile, sr, channelConfig, audioFormat, bufSize)
-            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                initializedRecorder = rec
-                chosenRate = sr
-                break
-            }
-            rec?.release()
-        }
-
-        val audioRecord = initializedRecorder
-        if (audioRecord == null) {
+        val opened = openBestRecorder(profile)
+        if (opened == null) {
             onError("无线麦克风初始化失败，请检查录音权限或占用情况")
             return null
         }
 
-        attachEffects(audioRecord.audioSessionId, profile)
+        var currentRecorder = opened.first
+        val chosenRate = opened.second
+        attachEffects(currentRecorder.audioSessionId, profile)
 
-        recorder = audioRecord
+        recorder = currentRecorder
         activeSampleRate = chosenRate
+        txQueue.clear()
         isStreaming = true
 
-        runCatching { audioRecord.startRecording() }.onFailure {
+        runCatching { currentRecorder.startRecording() }.onFailure {
             stop()
             onError("启动无线麦克风失败: ${it.message}")
             return null
         }
 
-        // 10ms PCM16 mono frame: 960 bytes @ 48kHz -> fits in a single UDP datagram with zero fragmentation
+        // Dedicated network sender coroutine so UDP/WS I/O never stalls AudioRecord.read()
+        sendJob = scope.launch(Dispatchers.IO) {
+            while (isActive && isStreaming) {
+                val frame = try {
+                    txQueue.poll(100, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+                onFrame(frame.pcm, frame.sampleRate, frame.seq)
+            }
+        }
+
+        // 10ms fixed PCM16 mono frame: 960 bytes @ 48kHz (single UDP MTU)
         val frameBytes = (chosenRate / 100) * 2
         readJob = scope.launch(Dispatchers.IO) {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-            val buf = ByteArray(frameBytes)
+            val readBuf = ByteArray(frameBytes)
+            val acc = ByteArray(frameBytes)
+            var accLen = 0
             val silence = ByteArray(frameBytes)
             var seq = 0
             var levelCounter = 0
+            var rebuiltOnce = false
 
             while (isActive && isStreaming) {
-                val readBytes = audioRecord.read(buf, 0, buf.size)
+                val readBytes = currentRecorder.read(readBuf, 0, frameBytes - accLen)
                 if (readBytes > 0) {
-                    seq += 1
-                    if (isMuted) {
-                        val silentFrame = if (readBytes == silence.size) silence else ByteArray(readBytes)
-                        onFrame(silentFrame, chosenRate, seq)
-                        levelCounter += 1
-                        if (levelCounter >= 4) {
-                            levelCounter = 0
-                            onLevel(0f)
+                    System.arraycopy(readBuf, 0, acc, accLen, readBytes)
+                    accLen += readBytes
+                    if (accLen >= frameBytes) {
+                        accLen = 0
+                        seq += 1
+                        val payload = if (isMuted) silence else acc.copyOf()
+                        val item = MicOutboundFrame(payload, chosenRate, seq)
+                        if (!txQueue.offer(item)) {
+                            txQueue.poll()
+                            txQueue.offer(item)
                         }
-                    } else {
-                        val payload = if (readBytes == buf.size) buf.copyOf() else buf.copyOf(readBytes)
-                        onFrame(payload, chosenRate, seq)
                         levelCounter += 1
                         if (levelCounter >= 4) {
                             levelCounter = 0
-                            onLevel(computeNormalizedLevel(payload))
+                            onLevel(if (isMuted) 0f else computeNormalizedLevel(payload))
                         }
                     }
                 } else if (readBytes < 0) {
+                    // Attempt one clean AudioRecord rebuild on ERROR_DEAD_OBJECT before failing loudly
+                    if (!rebuiltOnce && isStreaming) {
+                        rebuiltOnce = true
+                        releaseEffects()
+                        runCatching { currentRecorder.stop() }
+                        runCatching { currentRecorder.release() }
+                        val reopened = openBestRecorder(profile, preferredRate = chosenRate)
+                        if (reopened != null) {
+                            currentRecorder = reopened.first
+                            recorder = currentRecorder
+                            attachEffects(currentRecorder.audioSessionId, profile)
+                            if (runCatching { currentRecorder.startRecording() }.isSuccess) {
+                                accLen = 0
+                                continue
+                            }
+                        }
+                    }
+                    // Never leave isStreaming=true after read failure!
+                    isStreaming = false
+                    onLevel(0f)
+                    onError("麦克风采集异常中断 (code=$readBytes)，已自动停止")
                     break
                 }
             }
@@ -121,6 +148,32 @@ class WirelessMicStreamer(
         }
 
         return chosenRate
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openBestRecorder(
+        profile: MicAudioProfile,
+        preferredRate: Int? = null,
+    ): Pair<AudioRecord, Int>? {
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+        val candidateRates = if (preferredRate != null) {
+            listOf(preferredRate, 48000, 44100, 16000).distinct()
+        } else {
+            listOf(48000, 44100, 16000)
+        }
+        for (sr in candidateRates) {
+            val minBuf = AudioRecord.getMinBufferSize(sr, channelConfig, audioFormat)
+            if (minBuf <= 0) continue
+            val frameBytes = (sr / 100) * 2
+            val bufSize = maxOf(minBuf * 2, frameBytes * 8)
+            val rec = createRecorder(profile, sr, channelConfig, audioFormat, bufSize)
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                return rec to sr
+            }
+            rec?.release()
+        }
+        return null
     }
 
     @SuppressLint("MissingPermission")
@@ -181,6 +234,9 @@ class WirelessMicStreamer(
         isStreaming = false
         readJob?.cancel()
         readJob = null
+        sendJob?.cancel()
+        sendJob = null
+        txQueue.clear()
         releaseEffects()
         recorder?.let { rec ->
             runCatching { rec.stop() }

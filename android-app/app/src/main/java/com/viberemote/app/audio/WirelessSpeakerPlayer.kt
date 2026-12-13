@@ -19,51 +19,110 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.TreeMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 import kotlin.math.min
 import kotlin.math.sqrt
 
 private data class DecodedSpeakerChunk(
     val channels: Int,
+    val streamEpoch: Int,
     val seq: Long,
     val sampleRate: Int,
     val pcm16: ByteArray,
 )
 
+private class PlaybackSession(
+    val sessionId: Long,
+    val transport: MicTransportMode,
+    val duplexVoiceMode: Boolean,
+    val targetBufferMs: Int,
+) {
+    val stopped = AtomicBoolean(false)
+    val streamEpoch = AtomicInteger(0)
+    val packetsReceived = AtomicLong(0L)
+    val bufferLock = Object()
+    val reorderMap = TreeMap<Long, DecodedSpeakerChunk>()
+
+    var activeEpoch: Int = -1
+    var expectedSeq: Long = -1L
+    var bufferedBytes: Int = 0
+    var primed: Boolean = false
+    var lastFrameBytes: Int = 960
+    var lastSampleL: Short = 0
+    var lastSampleR: Short = 0
+    var wasSilent: Boolean = true
+
+    @Volatile
+    var udpSocket: DatagramSocket? = null
+    @Volatile
+    var audioTrack: AudioTrack? = null
+    @Volatile
+    var udpReceiveJob: Job? = null
+    @Volatile
+    var udpKeepAliveJob: Job? = null
+    @Volatile
+    var playbackJob: Job? = null
+
+    fun releaseTrackOnly() {
+        val tr = audioTrack
+        audioTrack = null
+        if (tr != null) {
+            runCatching { tr.pause() }
+            runCatching { tr.flush() }
+            runCatching { tr.release() }
+        }
+    }
+
+    fun close() {
+        if (!stopped.compareAndSet(false, true)) return
+        udpKeepAliveJob?.cancel()
+        udpReceiveJob?.cancel()
+        runCatching { udpSocket?.close() }
+        udpSocket = null
+        synchronized(bufferLock) {
+            reorderMap.clear()
+            bufferedBytes = 0
+            expectedSeq = -1L
+            primed = false
+            bufferLock.notifyAll()
+        }
+        playbackJob?.cancel()
+        releaseTrackOnly()
+    }
+}
+
 class WirelessSpeakerPlayer(
     private val scope: CoroutineScope,
 ) {
-    private var udpSocket: DatagramSocket? = null
-    private var udpReceiveJob: Job? = null
-    private var udpKeepAliveJob: Job? = null
-    private var playbackJob: Job? = null
-    private var audioTrack: AudioTrack? = null
-
-    private val bufferLock = Object()
-    private val reorderMap = TreeMap<Long, DecodedSpeakerChunk>()
-    private var expectedSeq: Long = -1L
-    private var bufferedBytes: Int = 0
-    private var primed: Boolean = false
-    private var lastSampleL: Short = 0
-    private var lastSampleR: Short = 0
-    private var wasSilent: Boolean = true
+    private val sessionSeq = AtomicLong(0L)
 
     @Volatile
-    var isPlaying: Boolean = false
-        private set
+    private var activeSession: PlaybackSession? = null
 
     @Volatile
     var isMuted: Boolean = false
 
     @Volatile
-    var targetBufferMs: Int = 80
+    var targetBufferMs: Int = 65
 
     @Volatile
     var localUdpPort: Int = 0
         private set
 
-    @Volatile
-    private var levelCallback: ((Float) -> Unit)? = null
+    val isPlaying: Boolean
+        get() = activeSession?.stopped?.get() == false
+
+    val receivedPackets: Long
+        get() = activeSession?.packetsReceived?.get() ?: 0L
+
+    fun updateStreamEpoch(epoch: Int) {
+        if (epoch > 0) {
+            activeSession?.streamEpoch?.set(epoch)
+        }
+    }
 
     fun start(
         config: ConnectionConfig,
@@ -71,281 +130,398 @@ class WirelessSpeakerPlayer(
         duplexVoiceMode: Boolean,
         bufferMs: Int,
         onLevel: (Float) -> Unit,
+        onPacketsChanged: (Long) -> Unit = {},
         onError: (String) -> Unit,
     ): Int {
         stop()
-        targetBufferMs = bufferMs.coerceIn(30, 180)
-        levelCallback = onLevel
-        synchronized(bufferLock) {
-            reorderMap.clear()
-            expectedSeq = -1L
-            bufferedBytes = 0
-            primed = false
-        }
-        lastSampleL = 0
-        lastSampleR = 0
-        wasSilent = true
-        isPlaying = true
+        targetBufferMs = bufferMs.coerceIn(40, 180)
+        val session = PlaybackSession(
+            sessionId = sessionSeq.incrementAndGet(),
+            transport = transport,
+            duplexVoiceMode = duplexVoiceMode,
+            targetBufferMs = targetBufferMs,
+        )
 
         var boundPort = 0
         if (transport == MicTransportMode.UDP) {
             val sock = runCatching {
                 DatagramSocket().apply {
-                    soTimeout = 400
+                    soTimeout = 350
                     runCatching { receiveBufferSize = 262144 }
                 }
             }.getOrElse { exc ->
-                isPlaying = false
+                session.close()
                 onError("无法创建音响接收 UDP 端口: ${exc.message}")
                 return 0
             }
-            udpSocket = sock
+            session.udpSocket = sock
             boundPort = sock.localPort
             localUdpPort = boundPort
 
-            // Start UDP receiver loop
-            udpReceiveJob = scope.launch(Dispatchers.IO) {
+            session.udpReceiveJob = scope.launch(Dispatchers.IO) {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 val rxBuf = ByteArray(4096)
-                while (isActive && isPlaying) {
+                while (isActive && !session.stopped.get()) {
                     val pkt = DatagramPacket(rxBuf, rxBuf.size)
                     try {
                         sock.receive(pkt)
                         if (pkt.length > 12) {
-                            enqueuePacket(pkt.data, pkt.length)
+                            enqueuePacket(session, pkt.data, pkt.length)
                         }
                     } catch (_: SocketTimeoutException) {
-                        // Normal idle timeout when Windows has no audio playing
+                        // Normal idle timeout when PC is silent
                     } catch (_: Exception) {
-                        if (!isPlaying) break
+                        if (session.stopped.get()) break
                     }
                 }
             }
 
-            // Periodically punch SREG|<token> so PC always targets this exact socket IP:port
-            udpKeepAliveJob = scope.launch(Dispatchers.IO) {
+            session.udpKeepAliveJob = scope.launch(Dispatchers.IO) {
                 val addr = runCatching { InetAddress.getByName(config.host) }.getOrNull() ?: return@launch
-                val regBytes = "SREG|${config.token}".toByteArray(Charsets.UTF_8)
-                repeat(3) {
-                    if (!isActive || !isPlaying) return@launch
+                repeat(4) {
+                    if (!isActive || session.stopped.get()) return@launch
+                    val ep = session.streamEpoch.get()
+                    val msg = if (ep > 0) "SREG|${config.token}|$ep" else "SREG|${config.token}"
+                    val regBytes = msg.toByteArray(Charsets.UTF_8)
                     runCatching { sock.send(DatagramPacket(regBytes, regBytes.size, addr, config.udpPort)) }
                     delay(120)
                 }
-                while (isActive && isPlaying) {
-                    delay(4000)
+                while (isActive && !session.stopped.get()) {
+                    delay(3500)
+                    val ep = session.streamEpoch.get()
+                    val msg = if (ep > 0) "SREG|${config.token}|$ep" else "SREG|${config.token}"
+                    val regBytes = msg.toByteArray(Charsets.UTF_8)
                     runCatching { sock.send(DatagramPacket(regBytes, regBytes.size, addr, config.udpPort)) }
                 }
             }
         }
 
-        // Dedicated AudioTrack consumer: pre-buffers before playback, lets hardware AudioTrack ring
-        // buffer absorb short Wi-Fi jitter instead of injecting choppy silence frames!
-        playbackJob = scope.launch(Dispatchers.IO) {
+        activeSession = session
+
+        session.playbackJob = scope.launch(Dispatchers.IO) {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             var currentRate = 48000
             var currentChannels = 2
             var levelTick = 0
             var idleSinceMs = 0L
 
-            while (isActive && isPlaying) {
-                val chunk = popNextChunk(
-                    sampleRate = currentRate,
-                    channels = currentChannels,
-                    waitMs = 60L,
-                )
-                if (chunk == null) {
-                    val nowMs = System.currentTimeMillis()
-                    if (idleSinceMs == 0L) idleSinceMs = nowMs
-                    // Only treat as true silence / underrun after 150ms of no packets
-                    if (nowMs - idleSinceMs >= 150L) {
-                        onLevel(0f)
-                        val track = audioTrack
-                        if (track != null && !wasSilent) {
-                            val fade = buildFadeOutFrame(
-                                currentChannels,
-                                lastSampleL,
-                                lastSampleR,
-                                frames = 32,
-                            )
-                            runCatching { track.write(fade, 0, fade.size, AudioTrack.WRITE_BLOCKING) }
-                            lastSampleL = 0
-                            lastSampleR = 0
-                            wasSilent = true
-                            synchronized(bufferLock) {
-                                primed = false
+            try {
+                while (isActive && !session.stopped.get()) {
+                    val chunk = popNextChunk(
+                        session = session,
+                        sampleRate = currentRate,
+                        channels = currentChannels,
+                    )
+                    if (chunk == null) {
+                        val nowMs = System.currentTimeMillis()
+                        if (idleSinceMs == 0L) idleSinceMs = nowMs
+                        if (nowMs - idleSinceMs >= 160L) {
+                            onLevel(0f)
+                            val tr = session.audioTrack
+                            if (tr != null && !session.wasSilent) {
+                                val fade = buildFadeOutFrame(
+                                    currentChannels,
+                                    session.lastSampleL,
+                                    session.lastSampleR,
+                                    frames = 32,
+                                )
+                                writeAllBytes(session, tr, fade)
+                                session.lastSampleL = 0
+                                session.lastSampleR = 0
+                                session.wasSilent = true
+                                synchronized(session.bufferLock) {
+                                    session.primed = false
+                                }
                             }
                         }
+                        continue
                     }
-                    continue
-                }
-                idleSinceMs = 0L
+                    idleSinceMs = 0L
 
-                if (audioTrack == null || chunk.sampleRate != currentRate || chunk.channels != currentChannels) {
-                    releaseAudioTrack()
-                    val created = createAudioTrack(
-                        sampleRate = chunk.sampleRate,
-                        channels = chunk.channels,
-                        duplexVoiceMode = duplexVoiceMode,
-                    )
-                    if (created == null) {
-                        onError("手机音响 AudioTrack 初始化失败 (${chunk.sampleRate}Hz)")
+                    if (session.audioTrack == null || chunk.sampleRate != currentRate || chunk.channels != currentChannels) {
+                        session.releaseTrackOnly()
+                        val created = createAudioTrack(
+                            sampleRate = chunk.sampleRate,
+                            channels = chunk.channels,
+                            duplexVoiceMode = session.duplexVoiceMode,
+                            bufferMs = session.targetBufferMs,
+                        )
+                        if (created == null) {
+                            onError("手机音响 AudioTrack 初始化失败 (${chunk.sampleRate}Hz)")
+                            break
+                        }
+                        session.audioTrack = created
+                        currentRate = chunk.sampleRate
+                        currentChannels = chunk.channels
+                        session.wasSilent = true
+                        runCatching { created.play() }
+                    }
+
+                    val track = session.audioTrack ?: continue
+                    if (isMuted) {
+                        onLevel(0f)
+                        session.wasSilent = true
+                        continue
+                    }
+
+                    val pcm = chunk.pcm16
+                    if (session.wasSilent) {
+                        applyFadeInInPlace(pcm, currentChannels, fadeFrames = 24)
+                        session.wasSilent = false
+                    }
+                    recordTailSamples(session, pcm, currentChannels)
+
+                    val writeResult = writeAllBytes(session, track, pcm)
+                    if (writeResult == AudioTrack.ERROR_DEAD_OBJECT) {
+                        // Rebuild AudioTrack seamlessly on audio route change (e.g. headphones plugged/unplugged)
+                        session.releaseTrackOnly()
+                        val rebuilt = createAudioTrack(
+                            sampleRate = currentRate,
+                            channels = currentChannels,
+                            duplexVoiceMode = session.duplexVoiceMode,
+                            bufferMs = session.targetBufferMs,
+                        )
+                        if (rebuilt == null) {
+                            onError("音响设备切换后重建失败")
+                            break
+                        }
+                        session.audioTrack = rebuilt
+                        session.wasSilent = true
+                        runCatching { rebuilt.play() }
+                        continue
+                    } else if (writeResult < 0) {
+                        onError("音响写入失败 (code=$writeResult)")
                         break
                     }
-                    audioTrack = created
-                    currentRate = chunk.sampleRate
-                    currentChannels = chunk.channels
-                    wasSilent = true
-                    runCatching { created.play() }
-                }
 
-                val track = audioTrack ?: continue
-                if (isMuted) {
-                    onLevel(0f)
-                    wasSilent = true
-                    continue
+                    levelTick += 1
+                    if (levelTick >= 4) {
+                        levelTick = 0
+                        onLevel(computeNormalizedLevel(pcm))
+                        onPacketsChanged(session.packetsReceived.get())
+                    }
                 }
-
-                val pcm = chunk.pcm16
-                if (wasSilent) {
-                    applyFadeInInPlace(pcm, currentChannels, fadeFrames = 24)
-                    wasSilent = false
-                }
-                recordTailSamples(pcm, currentChannels)
-
-                runCatching {
-                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
-                }
-                levelTick += 1
-                if (levelTick >= 4) {
-                    levelTick = 0
-                    onLevel(computeNormalizedLevel(pcm))
+            } finally {
+                onLevel(0f)
+                session.releaseTrackOnly()
+                if (activeSession === session) {
+                    activeSession = null
                 }
             }
-            onLevel(0f)
-            releaseAudioTrack()
         }
 
         return boundPort
     }
 
     fun enqueueWsPacket(raw: ByteArray) {
-        if (!isPlaying || raw.size <= 12) return
-        enqueuePacket(raw, raw.size)
+        val session = activeSession ?: return
+        if (session.stopped.get() || raw.size <= 12) return
+        enqueuePacket(session, raw, raw.size)
     }
 
-    private fun enqueuePacket(buf: ByteArray, length: Int) {
+    private fun enqueuePacket(session: PlaybackSession, buf: ByteArray, length: Int) {
         if (length <= 12) return
         if (buf[0] != 'V'.code.toByte() || buf[1] != 'S'.code.toByte()) return
-        if (buf[2].toInt() != 1) return
+        val version = buf[2].toInt() and 0xFF
         val channels = buf[3].toInt() and 0xFF
         if (channels != 1 && channels != 2) return
 
-        val bb = ByteBuffer.wrap(buf, 4, 8).order(ByteOrder.BIG_ENDIAN)
-        val seq = bb.int.toLong() and 0xFFFFFFFFL
-        val sampleRate = bb.int
+        val streamEpoch: Int
+        val seq: Long
+        val sampleRate: Int
+        val headerLen: Int
+        if (version == 2) {
+            if (length <= 14) return
+            headerLen = 14
+            val bb = ByteBuffer.wrap(buf, 4, 10).order(ByteOrder.BIG_ENDIAN)
+            streamEpoch = bb.short.toInt() and 0xFFFF
+            seq = bb.int.toLong() and 0xFFFFFFFFL
+            sampleRate = bb.int
+        } else if (version == 1) {
+            headerLen = 12
+            val bb = ByteBuffer.wrap(buf, 4, 8).order(ByteOrder.BIG_ENDIAN)
+            streamEpoch = 0
+            seq = bb.int.toLong() and 0xFFFFFFFFL
+            sampleRate = bb.int
+        } else {
+            return
+        }
+
         if (sampleRate < 8000 || sampleRate > 96000) return
-
-        val payloadLen = length - 12
+        val payloadLen = length - headerLen
         if (payloadLen < channels * 2) return
-        val pcm = buf.copyOfRange(12, length)
-        val item = DecodedSpeakerChunk(channels, seq, sampleRate, pcm)
+        val pcm = buf.copyOfRange(headerLen, length)
+        val item = DecodedSpeakerChunk(channels, streamEpoch, seq, sampleRate, pcm)
 
-        synchronized(bufferLock) {
-            if (expectedSeq >= 0L) {
-                val delta = (seq - expectedSeq) and 0xFFFFFFFFL
+        synchronized(session.bufferLock) {
+            if (session.stopped.get()) return
+
+            // New PC stream epoch (e.g. switched PC output device) -> reset seq cursor immediately!
+            if (streamEpoch > 0 && session.activeEpoch >= 0 && streamEpoch != session.activeEpoch) {
+                session.reorderMap.clear()
+                session.bufferedBytes = 0
+                session.primed = false
+                session.expectedSeq = seq
+                session.activeEpoch = streamEpoch
+            } else if (session.activeEpoch < 0) {
+                session.activeEpoch = streamEpoch
+                session.expectedSeq = seq
+            } else if (session.expectedSeq >= 0L) {
+                val delta = (seq - session.expectedSeq) and 0xFFFFFFFFL
                 if (delta > 0x80000000L) {
-                    return
+                    return // Stale packet behind cursor
                 }
-                // Large discontinuity (server restart / long silence jump) -> reset cursor cleanly
                 if (delta > 400L) {
-                    reorderMap.clear()
-                    bufferedBytes = 0
-                    primed = false
-                    expectedSeq = seq
+                    session.reorderMap.clear()
+                    session.bufferedBytes = 0
+                    session.primed = false
+                    session.expectedSeq = seq
                 }
-            } else {
-                expectedSeq = seq
             }
 
-            if (reorderMap.put(seq, item) == null) {
-                bufferedBytes += pcm.size
+            if (session.reorderMap.put(seq, item) == null) {
+                session.bufferedBytes += pcm.size
+                session.lastFrameBytes = pcm.size
+                session.packetsReceived.incrementAndGet()
             }
 
             val bytesPerMs = maxOf(1, (sampleRate * channels * 2) / 1000)
-            val targetBytes = targetBufferMs * bytesPerMs
-            val primeBytes = maxOf(bytesPerMs * 25, (targetBytes * 6) / 10)
-            if (!primed && bufferedBytes >= primeBytes) {
-                primed = true
+            val targetBytes = targetBufferMs.coerceIn(40, 180) * bytesPerMs
+            val primeBytes = maxOf(bytesPerMs * 40, targetBytes)
+            if (!session.primed && session.bufferedBytes >= primeBytes) {
+                session.primed = true
             }
 
-            // Conservative latency trim: only trim when backlog exceeds max(3x target, 180ms)
-            val maxBytes = maxOf(targetBytes * 3, 180 * bytesPerMs)
-            if (bufferedBytes > maxBytes) {
-                while (bufferedBytes > targetBytes && reorderMap.size > 1) {
-                    val firstKey = reorderMap.firstKey()
-                    val dropped = reorderMap.remove(firstKey) ?: break
-                    bufferedBytes -= dropped.pcm16.size
-                    expectedSeq = (firstKey + 1L) and 0xFFFFFFFFL
+            // Conservative latency cap: only trim if backlog exceeds max(3x target, 220ms)
+            val maxBytes = maxOf(targetBytes * 3, 220 * bytesPerMs)
+            if (session.bufferedBytes > maxBytes) {
+                while (session.bufferedBytes > targetBytes && session.reorderMap.size > 1) {
+                    val firstKey = session.reorderMap.firstKey()
+                    val dropped = session.reorderMap.remove(firstKey) ?: break
+                    session.bufferedBytes = maxOf(0, session.bufferedBytes - dropped.pcm16.size)
+                    session.expectedSeq = (firstKey + 1L) and 0xFFFFFFFFL
                 }
             }
-            bufferLock.notifyAll()
+            session.bufferLock.notifyAll()
         }
     }
 
-    private fun popNextChunk(sampleRate: Int, channels: Int, waitMs: Long): DecodedSpeakerChunk? {
-        synchronized(bufferLock) {
-            if (!primed) {
+    private fun popNextChunk(
+        session: PlaybackSession,
+        sampleRate: Int,
+        channels: Int,
+    ): DecodedSpeakerChunk? {
+        synchronized(session.bufferLock) {
+            if (session.stopped.get()) return null
+
+            // TRUE pre-buffering while-loop: never bypasses on packet #1!
+            if (!session.primed) {
                 val bytesPerMs = maxOf(1, (sampleRate * channels * 2) / 1000)
-                val primeBytes = maxOf(bytesPerMs * 25, (targetBufferMs * bytesPerMs * 6) / 10)
-                if (bufferedBytes < primeBytes) {
-                    runCatching { bufferLock.wait(waitMs) }
+                val primeBytes = maxOf(bytesPerMs * 40, targetBufferMs.coerceIn(40, 180) * bytesPerMs)
+                val deadlineMs = System.currentTimeMillis() + 260L
+                while (!session.stopped.get() && !session.primed && session.bufferedBytes < primeBytes) {
+                    val rem = deadlineMs - System.currentTimeMillis()
+                    if (rem <= 0L) break
+                    runCatching { session.bufferLock.wait(min(rem, 40L)) }
                 }
-                if (bufferedBytes < primeBytes) {
-                    // If a small burst arrived and stopped (e.g. short UI chime), play it once
-                    if (reorderMap.isEmpty()) return null
+                if (session.stopped.get() || session.reorderMap.isEmpty()) return null
+                if (session.bufferedBytes >= primeBytes || System.currentTimeMillis() >= deadlineMs) {
+                    session.primed = true
+                } else {
+                    return null
                 }
-                primed = true
             }
 
-            if (reorderMap.isEmpty()) {
-                runCatching { bufferLock.wait(waitMs) }
+            if (session.reorderMap.isEmpty()) {
+                runCatching { session.bufferLock.wait(50L) }
+                if (session.stopped.get() || session.reorderMap.isEmpty()) return null
             }
-            if (reorderMap.isEmpty()) return null
 
-            val firstKey = reorderMap.firstKey()
-            if (expectedSeq < 0L || firstKey == expectedSeq) {
-                val chunk = reorderMap.remove(firstKey) ?: return null
-                bufferedBytes = maxOf(0, bufferedBytes - chunk.pcm16.size)
-                expectedSeq = (firstKey + 1L) and 0xFFFFFFFFL
+            val firstKey = session.reorderMap.firstKey()
+            if (session.expectedSeq < 0L || firstKey == session.expectedSeq) {
+                val chunk = session.reorderMap.remove(firstKey) ?: return null
+                session.bufferedBytes = maxOf(0, session.bufferedBytes - chunk.pcm16.size)
+                session.expectedSeq = (firstKey + 1L) and 0xFFFFFFFFL
                 return chunk
             }
 
-            // Small seq±6 reorder window for out-of-order Wi-Fi UDP packets
-            val gap = (firstKey - expectedSeq) and 0xFFFFFFFFL
-            if (gap in 1L..6L && reorderMap.size < 6) {
-                runCatching { bufferLock.wait(min(waitMs, 16L)) }
-                if (reorderMap.containsKey(expectedSeq)) {
-                    val exact = reorderMap.remove(expectedSeq) ?: return null
-                    bufferedBytes = maxOf(0, bufferedBytes - exact.pcm16.size)
-                    expectedSeq = (expectedSeq + 1L) and 0xFFFFFFFFL
+            // Reorder window (seq±6): wait briefly up to 16ms total for the missing sequence number
+            val gap = (firstKey - session.expectedSeq) and 0xFFFFFFFFL
+            if (gap in 1L..6L && session.reorderMap.size < 8) {
+                val waitUntil = System.currentTimeMillis() + 16L
+                while (!session.stopped.get() && !session.reorderMap.containsKey(session.expectedSeq)) {
+                    val rem = waitUntil - System.currentTimeMillis()
+                    if (rem <= 0L) break
+                    runCatching { session.bufferLock.wait(rem) }
+                }
+                if (session.stopped.get() || session.reorderMap.isEmpty()) return null
+                if (session.reorderMap.containsKey(session.expectedSeq)) {
+                    val exact = session.reorderMap.remove(session.expectedSeq) ?: return null
+                    session.bufferedBytes = maxOf(0, session.bufferedBytes - exact.pcm16.size)
+                    session.expectedSeq = (session.expectedSeq + 1L) and 0xFFFFFFFFL
                     return exact
                 }
             }
 
-            val nextKey = reorderMap.firstKey()
-            val next = reorderMap.remove(nextKey) ?: return null
-            bufferedBytes = maxOf(0, bufferedBytes - next.pcm16.size)
-            expectedSeq = (nextKey + 1L) and 0xFFFFFFFFL
+            // Fixed-frame PLC: if 1..3 packets are genuinely lost, synthesize one smooth decaying 5ms frame
+            // to preserve timeline continuity instead of hard-splicing discontinuous waveforms!
+            val postGap = if (session.reorderMap.isNotEmpty()) {
+                (session.reorderMap.firstKey() - session.expectedSeq) and 0xFFFFFFFFL
+            } else {
+                0L
+            }
+            if (postGap in 1L..3L) {
+                val missingSeq = session.expectedSeq
+                session.expectedSeq = (missingSeq + 1L) and 0xFFFFFFFFL
+                val frameLen = maxOf(channels * 2, session.lastFrameBytes)
+                val plcPcm = buildPlcDecayFrame(
+                    channels = channels,
+                    startL = session.lastSampleL,
+                    startR = session.lastSampleR,
+                    byteLen = frameLen,
+                )
+                return DecodedSpeakerChunk(
+                    channels = channels,
+                    streamEpoch = maxOf(0, session.activeEpoch),
+                    seq = missingSeq,
+                    sampleRate = sampleRate,
+                    pcm16 = plcPcm,
+                )
+            }
+
+            if (session.reorderMap.isEmpty()) return null
+            val nextKey = session.reorderMap.firstKey()
+            val next = session.reorderMap.remove(nextKey) ?: return null
+            session.bufferedBytes = maxOf(0, session.bufferedBytes - next.pcm16.size)
+            session.expectedSeq = (nextKey + 1L) and 0xFFFFFFFFL
             return next
         }
     }
 
-    private fun recordTailSamples(pcm: ByteArray, channels: Int) {
+    private fun writeAllBytes(session: PlaybackSession, track: AudioTrack, data: ByteArray): Int {
+        var offset = 0
+        while (offset < data.size && !session.stopped.get()) {
+            val written = runCatching {
+                track.write(data, offset, data.size - offset, AudioTrack.WRITE_BLOCKING)
+            }.getOrElse { return AudioTrack.ERROR_INVALID_OPERATION }
+            if (written > 0) {
+                offset += written
+            } else if (written < 0) {
+                return written
+            } else {
+                // Zero progress guard
+                break
+            }
+        }
+        return offset
+    }
+
+    private fun recordTailSamples(session: PlaybackSession, pcm: ByteArray, channels: Int) {
         val frameBytes = channels * 2
         if (pcm.size < frameBytes) return
         val base = pcm.size - frameBytes
-        lastSampleL = readInt16LE(pcm, base)
-        lastSampleR = if (channels >= 2) readInt16LE(pcm, base + 2) else lastSampleL
+        session.lastSampleL = readInt16LE(pcm, base)
+        session.lastSampleR = if (channels >= 2) readInt16LE(pcm, base + 2) else session.lastSampleL
     }
 
     private fun buildFadeOutFrame(channels: Int, startL: Short, startR: Short, frames: Int): ByteArray {
@@ -354,6 +530,24 @@ class WirelessSpeakerPlayer(
             val scale = 1.0f - (i.toFloat() / frames.toFloat())
             val l = (startL * scale).toInt().coerceIn(-32768, 32767).toShort()
             val pos = i * channels * 2
+            writeInt16LE(out, pos, l)
+            if (channels >= 2) {
+                val r = (startR * scale).toInt().coerceIn(-32768, 32767).toShort()
+                writeInt16LE(out, pos + 2, r)
+            }
+        }
+        return out
+    }
+
+    private fun buildPlcDecayFrame(channels: Int, startL: Short, startR: Short, byteLen: Int): ByteArray {
+        val frameBytes = channels * 2
+        val frames = maxOf(1, byteLen / frameBytes)
+        val out = ByteArray(frames * frameBytes)
+        val decayFrames = min(frames, 48)
+        for (i in 0 until decayFrames) {
+            val scale = (1.0f - (i.toFloat() / decayFrames.toFloat())) * 0.7f
+            val l = (startL * scale).toInt().coerceIn(-32768, 32767).toShort()
+            val pos = i * frameBytes
             writeInt16LE(out, pos, l)
             if (channels >= 2) {
                 val r = (startR * scale).toInt().coerceIn(-32768, 32767).toShort()
@@ -394,6 +588,7 @@ class WirelessSpeakerPlayer(
         sampleRate: Int,
         channels: Int,
         duplexVoiceMode: Boolean,
+        bufferMs: Int,
     ): AudioTrack? {
         val channelMask = if (channels >= 2) {
             AudioFormat.CHANNEL_OUT_STEREO
@@ -407,9 +602,7 @@ class WirelessSpeakerPlayer(
         )
         if (minBuf <= 0) return null
 
-        // Give AudioFlinger a generous hardware ring buffer (2x minBuf or targetBufferMs) so
-        // normal Wi-Fi bursts never underrun the hardware DAC!
-        val targetBytes = (sampleRate * channels * 2 * targetBufferMs) / 1000
+        val targetBytes = (sampleRate * channels * 2 * bufferMs) / 1000
         val bufSize = maxOf(minBuf * 2, targetBytes)
 
         val attrs = AudioAttributes.Builder()
@@ -436,49 +629,21 @@ class WirelessSpeakerPlayer(
             .build()
 
         return runCatching {
-            val builder = AudioTrack.Builder()
+            AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-            // Keep normal mode (not LOW_LATENCY) when buffer >= 60ms or in duplex mode:
-            // Android's normal mixer track uses a much smoother hardware pipeline with far fewer dropouts.
-            if (!duplexVoiceMode && targetBufferMs <= 50) {
-                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            }
-            builder.build().takeIf { it.state == AudioTrack.STATE_INITIALIZED }
+                .build()
+                .takeIf { it.state == AudioTrack.STATE_INITIALIZED }
         }.getOrNull()
     }
 
-    private fun releaseAudioTrack() {
-        audioTrack?.let { tr ->
-            runCatching { tr.pause() }
-            runCatching { tr.flush() }
-            runCatching { tr.release() }
-        }
-        audioTrack = null
-    }
-
     fun stop() {
-        isPlaying = false
         localUdpPort = 0
-        udpKeepAliveJob?.cancel()
-        udpKeepAliveJob = null
-        udpReceiveJob?.cancel()
-        udpReceiveJob = null
-        runCatching { udpSocket?.close() }
-        udpSocket = null
-        synchronized(bufferLock) {
-            reorderMap.clear()
-            bufferedBytes = 0
-            expectedSeq = -1L
-            primed = false
-            bufferLock.notifyAll()
-        }
-        playbackJob?.cancel()
-        playbackJob = null
-        releaseAudioTrack()
-        levelCallback?.invoke(0f)
+        val sess = activeSession
+        activeSession = null
+        sess?.close()
     }
 
     private fun computeNormalizedLevel(pcm16: ByteArray): Float {

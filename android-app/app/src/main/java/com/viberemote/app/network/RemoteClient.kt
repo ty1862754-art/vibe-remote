@@ -47,6 +47,7 @@ data class VirtualMicDevice(
 data class VirtualMicStatus(
     val active: Boolean = false,
     val muted: Boolean = false,
+    val epoch: Int = 0,
     val transport: String = "udp",
     val vbCableInstalled: Boolean = false,
     val deviceName: String = "",
@@ -76,6 +77,7 @@ data class WirelessSpeakerDevice(
 data class WirelessSpeakerStatus(
     val active: Boolean = false,
     val muted: Boolean = false,
+    val epoch: Int = 0,
     val transport: String = "udp",
     val loopbackAvailable: Boolean = false,
     val deviceName: String = "",
@@ -141,6 +143,7 @@ class RemoteClient(
     @Volatile
     private var manualDisconnect: Boolean = false
 
+    private val connectionEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private var reconnectJob: Job? = null
     private var heartbeatJob: Job? = null
 
@@ -154,7 +157,9 @@ class RemoteClient(
         }
         manualDisconnect = false
         activeConfig = config
+        cachedUdpAddress = null
         reconnectJob?.cancel()
+        heartbeatJob?.cancel()
         closeSocketsOnly()
 
         scope.launch(Dispatchers.IO) {
@@ -168,9 +173,11 @@ class RemoteClient(
 
     fun disconnect() {
         manualDisconnect = true
+        connectionEpoch.incrementAndGet()
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
         closeSocketsOnly()
+        cachedUdpAddress = null
         _status.value = _status.value.copy(
             connectionState = ConnectionState.DISCONNECTED,
             voiceState = "idle",
@@ -188,6 +195,12 @@ class RemoteClient(
     }
 
     private fun openWebSocket(config: ConnectionConfig) {
+        val myEpoch = connectionEpoch.incrementAndGet()
+        reconnectJob?.cancel()
+        heartbeatJob?.cancel()
+        webSocket?.close(1000, "superseded")
+        webSocket = null
+
         _status.value = _status.value.copy(
             connectionState = ConnectionState.CONNECTING,
             statusMessage = "正在连接 ${config.host}:${config.wsPort}...",
@@ -196,18 +209,24 @@ class RemoteClient(
         val request = Request.Builder().url(config.wsUrl()).build()
         webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (connectionEpoch.get() != myEpoch) {
+                    webSocket.close(1000, "stale")
+                    return
+                }
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.CONNECTED,
                     statusMessage = "已连接 ${config.host}",
                 )
-                startHeartbeat()
+                startHeartbeat(myEpoch)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (connectionEpoch.get() != myEpoch) return
                 handleServerJson(text)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (connectionEpoch.get() != myEpoch) return
                 onSpeakerBinaryPacket(bytes.toByteArray())
             }
 
@@ -216,48 +235,55 @@ class RemoteClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (connectionEpoch.get() != myEpoch) return
                 heartbeatJob?.cancel()
-                val errMsg = if (code == 4001) "配对码 Token 错误，请重新扫码" else "连接已断开"
+                val badToken = code == 4001
+                val errMsg = if (badToken) "配对码 Token 错误，请重新扫码" else "连接已断开"
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
                     voiceState = "idle",
                     statusMessage = errMsg,
                 )
-                if (!manualDisconnect && code != 4001) {
-                    scheduleReconnect()
+                if (!manualDisconnect && !badToken) {
+                    scheduleReconnect(myEpoch)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (connectionEpoch.get() != myEpoch) return
                 heartbeatJob?.cancel()
+                val httpCode = response?.code ?: 0
+                val badToken = httpCode == 401 || httpCode == 403
                 _status.value = _status.value.copy(
                     connectionState = ConnectionState.DISCONNECTED,
                     voiceState = "idle",
-                    statusMessage = "连接失败，重试中...",
+                    statusMessage = if (badToken) "配对码错误，请重新扫码" else "连接失败，重试中...",
                 )
-                if (!manualDisconnect) {
-                    scheduleReconnect()
+                if (!manualDisconnect && !badToken) {
+                    scheduleReconnect(myEpoch)
                 }
             }
         })
     }
 
-    private fun startHeartbeat() {
+    private fun startHeartbeat(expectedEpoch: Long) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
+            while (isActive && connectionEpoch.get() == expectedEpoch) {
                 delay(8000)
-                sendJson(JSONObject().put("type", "ping"))
+                if (connectionEpoch.get() == expectedEpoch) {
+                    sendJson(JSONObject().put("type", "ping"))
+                }
             }
         }
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(expectedEpoch: Long) {
         reconnectJob?.cancel()
         val cfg = activeConfig ?: return
         reconnectJob = scope.launch(Dispatchers.IO) {
             delay(2000)
-            if (!manualDisconnect) {
+            if (!manualDisconnect && connectionEpoch.get() == expectedEpoch) {
                 openWebSocket(cfg)
             }
         }
@@ -438,6 +464,7 @@ class RemoteClient(
         return VirtualMicStatus(
             active = obj.optBoolean("active", fallback.active),
             muted = obj.optBoolean("muted", fallback.muted),
+            epoch = obj.optInt("epoch", fallback.epoch),
             transport = obj.optString("transport", fallback.transport),
             vbCableInstalled = obj.optBoolean("vb_cable_installed", fallback.vbCableInstalled),
             deviceName = obj.optString("device_name", fallback.deviceName),
@@ -485,6 +512,7 @@ class RemoteClient(
         return WirelessSpeakerStatus(
             active = obj.optBoolean("active", fallback.active),
             muted = obj.optBoolean("muted", fallback.muted),
+            epoch = obj.optInt("epoch", fallback.epoch),
             transport = obj.optString("transport", fallback.transport),
             loopbackAvailable = obj.optBoolean("loopback_available", fallback.loopbackAvailable),
             deviceName = obj.optString("device_name", fallback.deviceName),
@@ -605,6 +633,8 @@ class RemoteClient(
      * for minimal latency (100 packets/sec @ 10ms frame size).
      */
     fun sendUdpMicFrameDirect(pcmBytes: ByteArray, sampleRate: Int, seq: Int) {
+        // Privacy guard: NEVER send raw microphone PCM over UDP when disconnected from PC!
+        if (_status.value.connectionState != ConnectionState.CONNECTED) return
         val cfg = activeConfig ?: return
         var addr = cachedUdpAddress
         if (addr == null) {
